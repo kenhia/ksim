@@ -87,7 +87,7 @@ What it says:
   little better than the law expects. The "fitted exponent" column is the
   exponent that would call each battle exactly even: 2 is the square law.
 
-**Used: the square law**, which was also Ken's lean on korg 5486. It is shown
+**Decided: the square law.** Ken chose it after seeing this table (korg 5486). It is shown
 in the panel as "score", with the note "50% = fought evenly, for its size".
 Changing it is one function (`Session::record` calls `square_share`;
 `Tally::share(team, exponent)` takes any exponent).
