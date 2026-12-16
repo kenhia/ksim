@@ -15,3 +15,19 @@ check:
 # Apply formatting
 fmt:
     cargo fmt
+
+# Open the ksim window
+run:
+    cargo run --release -p ksim-shell
+
+# Run one battle with no window (arguments pass through, e.g. --seed 3)
+battle *ARGS:
+    cargo run --release -q -p ksim-run -- battle {{ARGS}}
+
+# Doctrine-versus-doctrine wins table, both sides
+matrix *ARGS:
+    cargo run --release -q -p ksim-run -- matrix {{ARGS}}
+
+# Time the simulation step at several fleet sizes
+bench *ARGS:
+    cargo run --release -q -p ksim-run -- bench {{ARGS}}

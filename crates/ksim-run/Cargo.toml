@@ -1,0 +1,10 @@
+[package]
+name = "ksim-run"
+description = "Headless runner for ksim: single battles, doctrine matrices and benchmarks."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ksim-flock = { path = "../ksim-flock" }

@@ -63,8 +63,10 @@ over ceremony.
 shell hosting any number of sims, each sim a plain library that also runs
 headless. The first sim is flocking drone combat. korg project: `ksim`.
 
-**Status: fresh scaffold.** The workspace holds one empty crate, `ksim-flock`.
-Nothing is ported yet. Sprint 001 ports the browser prototype.
+**Status: the first sim runs.** Three crates: `ksim-flock` (the flocking
+combat rules, no dependencies), `ksim-run` (headless battles, doctrine matrix,
+benchmark) and `ksim-shell` (the window; binary `ksim`). The step is still
+single-threaded.
 
 ### Decisions already made (do not reopen without Ken)
 
@@ -82,11 +84,17 @@ Nothing is ported yet. Sprint 001 ports the browser prototype.
 - `just check` is the gate: `cargo fmt --check`, clippy with warnings as
   errors, `cargo test`. Extend it; do not weaken it.
 - The toolchain is pinned in `rust-toolchain.toml`, mirrored from treecat.
+- `just run` opens the window; `just battle`, `just matrix` and `just bench`
+  run headless. `ksim --exit-after 9 --screenshot f.png --at 7` runs the window
+  unattended and saves a frame, which is how to check it over ssh (on komarchy
+  set `XDG_RUNTIME_DIR` and `WAYLAND_DISPLAY` first).
 - The dev profile is optimised (`opt-level = 2`) because an unoptimised
   simulation is unwatchable.
 
 ### Read first
 
+- `crates/ksim-shell/src/scene.rs` — the `Scene` trait, the only thing a new
+  sim has to implement to appear in the window.
 - `docs/flock-poc.md` — the prototype's rules, constants and findings. This is
   the spec for the port.
 - `poc/flock.html` — the prototype itself; one file, open it in a browser.
@@ -104,4 +112,11 @@ Nothing is ported yet. Sprint 001 ports the browser prototype.
 - **Fairness is a tested property.** The prototype once had a neighbour-scan
   cap that favoured one side 454–0 in mirror matches. Keep a mirror-match test,
   and never let a result depend on array or scan order.
+- **eframe owns the window and re-exports wgpu and egui.** Use
+  `eframe::egui_wgpu::wgpu`, never a direct `wgpu` dependency, or the two
+  versions drift apart. These crates change their APIs often: read the source
+  under `~/.cargo/registry` rather than trusting memory.
+- **A battle's result is the same on both machines** for the same seed and
+  settings (`ksim-run battle` prints a checksum). Keep it that way: no
+  platform-dependent maths in a sim crate.
 - This is a public repo: no host addresses, tailnet names or tokens in it.
