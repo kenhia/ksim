@@ -5,7 +5,7 @@
 //!                 [--fa NAME] [--fb NAME] [--rocks N] [--size WxH]
 //! ksim-run usage: ksim-run <battle|matrix|underdog|bench> [options] [--seeds N] [--per-side N] [--rocks N] [--size WxH]
 //! ksim-run underdog [--seeds N] [--small N] [--a NAME] [--b NAME]
-//! ksim-run bench  [--steps N]
+//! ksim-run bench  [--steps N] [--threads N]
 //! ```
 
 use ksim_flock::{Config, Doctrine, Flock, Formation, Outcome, DT};
@@ -23,12 +23,13 @@ usage: ksim-run <battle|matrix|bench> [options]
            --na N --nb N         fleet size for the left and right side
            --a NAME --b NAME     doctrine for the left and right side
            --fa NAME --fb NAME   formation for the left and right side
+           --threads N           threads for the step (never changes the result)
   matrix   every doctrine against every other, both sides, over many seeds
            --seeds N  --per-side N  --rocks N  --size WxH
   underdog uneven battles, scored by each candidate formula
            --seeds N  --small N (the smaller fleet)  --a NAME --b NAME
   bench    milliseconds per step at several fleet sizes (build with --release)
-           --steps N
+           --steps N  --threads N (default: every core)
 
 doctrines:  Swarm Phalanx Pincer Skirmish
 formations: Block Wall Wedge Column Wings Squadrons Scatter Ring Core";
@@ -116,6 +117,7 @@ fn par_map<T: Sync, R: Send>(jobs: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
 fn battle(options: &Options) -> Result<(), String> {
     let cfg = base_config(options)?;
     let mut flock = Flock::new(&cfg);
+    flock.threads = number(options, "threads", flock.threads)?;
     let started = Instant::now();
     let outcome = flock.run();
     let wall = started.elapsed().as_secs_f64();
@@ -191,7 +193,10 @@ fn matrix(options: &Options) -> Result<(), String> {
             seed,
             ..base.clone()
         };
-        Flock::new(&cfg).run()
+        // The battles already fill every core between them.
+        let mut flock = Flock::new(&cfg);
+        flock.threads = 1;
+        flock.run()
     });
 
     // wins[r][c]: battles doctrine r won against doctrine c, from either side.
@@ -295,6 +300,7 @@ fn underdog(options: &Options) -> Result<(), String> {
                     ..Config::default()
                 };
                 let mut flock = Flock::new(&cfg);
+                flock.threads = 1;
                 flock.run();
                 (flock.tally(), small_side)
             });
@@ -333,6 +339,10 @@ fn underdog(options: &Options) -> Result<(), String> {
 
 fn bench(options: &Options) -> Result<(), String> {
     let steps: usize = number(options, "steps", 300)?;
+    let threads: Option<usize> = options
+        .get("threads")
+        .map(|_| number(options, "threads", 1))
+        .transpose()?;
     if cfg!(debug_assertions) {
         println!("note: this is a debug build; use `cargo run --release` for real numbers\n");
     }
@@ -377,6 +387,7 @@ fn bench(options: &Options) -> Result<(), String> {
                 ..Config::default()
             };
             let mut flock = Flock::new(&cfg);
+            flock.threads = threads.unwrap_or(flock.threads);
             let opening = time(&mut flock);
             let melee = time(&mut flock);
             let field = format!("{:.0}x{:.0}", cfg.width, cfg.height);
@@ -384,6 +395,14 @@ fn bench(options: &Options) -> Result<(), String> {
         }
         println!();
     }
+    println!(
+        "threads: {}",
+        threads.unwrap_or_else(|| Flock::new(&Config {
+            size: [1; 2],
+            ..Config::default()
+        })
+        .threads)
+    );
     println!(
         "opening = first {steps} steps, melee = the next {steps}; 16.7 ms is one 60 fps frame"
     );
