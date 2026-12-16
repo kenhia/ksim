@@ -4,10 +4,12 @@
 //! [`scene::Scene`] supplies everything specific to one simulation.
 //!
 //! ```text
-//! ksim [--exit-after SECONDS] [--screenshot FILE.png [--at SECONDS]]
+//! ksim [--random] [--speed 1|2|4|8]
+//!      [--exit-after SECONDS] [--screenshot FILE.png [--at SECONDS]]
 //! ```
 //!
-//! The options exist so the window can be checked without anyone watching:
+//! `--random` starts with every random option on. The rest exist so the
+//! window can be checked without anyone watching:
 //! run for a few seconds, save a frame, print what happened, and exit.
 
 mod darts;
@@ -31,6 +33,10 @@ const MAX_CATCH_UP: usize = 4;
 
 #[derive(Default)]
 struct Options {
+    /// Start with every random option on.
+    random: bool,
+    /// Starting speed multiplier.
+    speed: usize,
     exit_after: Option<f32>,
     screenshot: Option<PathBuf>,
     screenshot_at: f32,
@@ -39,6 +45,7 @@ struct Options {
 fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut options = Options {
         screenshot_at: 4.0,
+        speed: 1,
         ..Options::default()
     };
     let mut it = args.iter();
@@ -52,6 +59,14 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--exit-after" => options.exit_after = Some(seconds(value()?)?),
             "--screenshot" => options.screenshot = Some(PathBuf::from(value()?)),
             "--at" => options.screenshot_at = seconds(value()?)?,
+            "--random" => options.random = true,
+            "--speed" => {
+                let v = value()?;
+                options.speed = match v.parse() {
+                    Ok(speed @ (1 | 2 | 4 | 8)) => speed,
+                    _ => return Err(format!("`--speed {v}` should be 1, 2, 4 or 8")),
+                };
+            }
             other => return Err(format!("unknown option `{other}`")),
         }
     }
@@ -88,10 +103,10 @@ struct Shell {
 impl Shell {
     fn new(scene: Box<dyn Scene>, options: Options) -> Self {
         Shell {
+            speed: options.speed,
             scene,
             options,
             paused: false,
-            speed: 1,
             backlog: 0.0,
             fps: 60.0,
             step_ms: 0.0,
@@ -136,7 +151,7 @@ impl Shell {
             .selected_text(format!("{}×", self.speed))
             .width(44.0)
             .show_ui(ui, |ui| {
-                for speed in [1, 2, 4] {
+                for speed in [1, 2, 4, 8] {
                     ui.selectable_value(&mut self.speed, speed, format!("{speed}×"));
                 }
             });
@@ -249,7 +264,7 @@ fn main() -> ExitCode {
     let options = match parse_options(&args) {
         Ok(options) => options,
         Err(message) => {
-            eprintln!("error: {message}\nusage: ksim [--exit-after SECONDS] [--screenshot FILE.png [--at SECONDS]]");
+            eprintln!("error: {message}\nusage: ksim [--random] [--speed N] [--exit-after SECONDS] [--screenshot FILE.png [--at SECONDS]]");
             return ExitCode::FAILURE;
         }
     };
@@ -259,6 +274,7 @@ fn main() -> ExitCode {
             .with_inner_size([1280.0, 800.0]),
         ..Default::default()
     };
+    let random = options.random;
     let result = eframe::run_native(
         "ksim",
         native,
@@ -275,7 +291,7 @@ fn main() -> ExitCode {
             darts::install(render_state);
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
             Ok(Box::new(Shell::new(
-                Box::new(flock_scene::FlockScene::new()),
+                Box::new(flock_scene::FlockScene::new(random)),
                 options,
             )))
         }),
@@ -311,7 +327,11 @@ mod tests {
         assert_eq!(options.exit_after, Some(5.0));
         assert_eq!(options.screenshot, Some(PathBuf::from("a.png")));
         assert_eq!(options.screenshot_at, 2.5);
-        assert!(parse_options(&[]).unwrap().exit_after.is_none());
+        let plain = parse_options(&[]).unwrap();
+        assert!(plain.exit_after.is_none() && !plain.random && plain.speed == 1);
+        let fast = parse_options(&strings(&["--random", "--speed", "4"])).unwrap();
+        assert!(fast.random && fast.speed == 4);
+        assert!(parse_options(&strings(&["--speed", "3"])).is_err());
     }
 
     #[test]

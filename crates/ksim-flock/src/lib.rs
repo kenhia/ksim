@@ -25,9 +25,12 @@
 
 mod formation;
 mod rng;
+mod score;
 
 pub use formation::Formation;
-use rng::{hash01, Rng};
+pub use rng::hash01;
+use rng::Rng;
+pub use score::Tally;
 use std::f32::consts::TAU;
 
 /// Seconds of simulated time per [`Flock::step`].
@@ -119,8 +122,8 @@ impl Doctrine {
 pub struct Config {
     pub width: f32,
     pub height: f32,
-    /// Drones on each side.
-    pub per_side: usize,
+    /// Drones on team 0 (left) and team 1 (right). The sides need not match.
+    pub size: [usize; 2],
     /// Doctrine for team 0 (left) and team 1 (right).
     pub doctrine: [Doctrine; 2],
     pub formation: [Formation; 2],
@@ -134,7 +137,7 @@ impl Default for Config {
         Config {
             width: 1024.0,
             height: 768.0,
-            per_side: 700,
+            size: [700; 2],
             doctrine: [Doctrine::SWARM, Doctrine::PINCER],
             formation: [Formation::Block, Formation::Block],
             rocks: 0,
@@ -197,7 +200,7 @@ pub struct Flock {
     pub width: f32,
     pub height: f32,
     /// Starting strength of each side.
-    pub per_side: usize,
+    pub start: [usize; 2],
     /// May be changed between steps; takes effect on the next one.
     pub doctrine: [Doctrine; 2],
     pub rocks: Vec<Rock>,
@@ -270,7 +273,7 @@ fn shot_blocked(rocks: &[Rock], from: [f32; 2], to: [f32; 2]) -> bool {
 impl Flock {
     pub fn new(cfg: &Config) -> Flock {
         let mut rng = Rng::new(cfg.seed);
-        let n = cfg.per_side * 2;
+        let n = cfg.size[0] + cfg.size[1];
         let (w, h) = (cfg.width, cfg.height);
         let cols = ((w / CELL).ceil() as usize).max(1);
         let rows = ((h / CELL).ceil() as usize).max(1);
@@ -278,10 +281,10 @@ impl Flock {
         let mut flock = Flock {
             width: w,
             height: h,
-            per_side: cfg.per_side,
+            start: cfg.size,
             doctrine: cfg.doctrine,
             rocks: Vec::with_capacity(cfg.rocks),
-            count: [cfg.per_side; 2],
+            count: cfg.size,
             time: 0.0,
             shots: Vec::new(),
             deaths: Vec::new(),
@@ -314,10 +317,12 @@ impl Flock {
             gteam: vec![0; n],
         };
 
-        for i in 0..n {
-            // Teams are interleaved, and each drone belongs to one of two wings.
-            let team = (i % 2) as u8;
-            let k = i / 2;
+        // Teams are interleaved for as long as both have drones left to place,
+        // and each drone belongs to one of two wings. `k` counts within a team.
+        let order = (0..cfg.size[0].max(cfg.size[1]))
+            .flat_map(|k| [(0u8, k), (1u8, k)])
+            .filter(|&(team, k)| k < cfg.size[team as usize]);
+        for (i, (team, k)) in order.enumerate() {
             let [x, y, vx, vy] = cfg.formation[team as usize].place(team, k, w, h, &mut rng);
             flock.team[i] = team;
             flock.wing[i] = if k % 2 == 1 { 1.0 } else { -1.0 };
@@ -375,6 +380,14 @@ impl Flock {
             std::cmp::Ordering::Less => Outcome::Win(1),
             std::cmp::Ordering::Equal => Outcome::Draw,
         })
+    }
+
+    /// Starting and remaining strength, for scoring.
+    pub fn tally(&self) -> Tally {
+        Tally {
+            start: self.start,
+            left: self.count,
+        }
     }
 
     /// Step until the battle is decided or the time limit passes.
@@ -471,7 +484,7 @@ impl Flock {
             cx[t] /= c;
             cy[t] /= c;
         }
-        let last_stand = [0, 1].map(|t| (self.count[t] as f32) < self.per_side as f32 * LAST_STAND);
+        let last_stand = [0, 1].map(|t| (self.count[t] as f32) < self.start[t] as f32 * LAST_STAND);
 
         self.build_grid();
 
@@ -721,7 +734,7 @@ mod tests {
         Config {
             width: 640.0,
             height: 480.0,
-            per_side: 120,
+            size: [120; 2],
             seed,
             ..Config::default()
         }
@@ -794,6 +807,54 @@ mod tests {
         }
     }
 
+    /// Unequal sides must not bring a side bias back: the bigger fleet should
+    /// do as well from the right as from the left.
+    #[test]
+    fn the_bigger_side_does_as_well_from_either_side() {
+        let battles = 16;
+        let mut wins = [0u32; 2];
+        let mut survivors = [0usize; 2];
+        for big_side in 0..2 {
+            for seed in 0..battles {
+                let mut size = [80; 2];
+                size[big_side] = 110;
+                let cfg = Config {
+                    size,
+                    doctrine: [Doctrine::SWARM; 2],
+                    ..small(seed)
+                };
+                let mut flock = Flock::new(&cfg);
+                assert_eq!(flock.count, size);
+                if flock.run() == Outcome::Win(big_side as u8) {
+                    wins[big_side] += 1;
+                }
+                survivors[big_side] += flock.count[big_side];
+            }
+        }
+        assert!(
+            wins[0] >= 14 && wins[1] >= 14,
+            "the bigger side won {wins:?} of {battles}"
+        );
+        let (lo, hi) = (
+            survivors[0].min(survivors[1]),
+            survivors[0].max(survivors[1]),
+        );
+        assert!(
+            hi as f32 <= lo as f32 * 1.2,
+            "survivors when bigger on the left and right: {survivors:?}"
+        );
+    }
+
+    #[test]
+    fn a_one_sided_field_is_already_decided() {
+        let flock = Flock::new(&Config {
+            size: [40, 0],
+            ..small(1)
+        });
+        assert_eq!(flock.outcome(), Some(Outcome::Win(0)));
+        assert_eq!(flock.drones().count(), 40);
+    }
+
     #[test]
     fn drones_stay_out_of_rocks_and_on_the_field() {
         let cfg = Config {
@@ -854,7 +915,7 @@ mod tests {
             shots += flock.shots.len();
             deaths += flock.deaths.len();
         }
-        let lost = 2 * flock.per_side - flock.count[0] - flock.count[1];
+        let lost = flock.start[0] + flock.start[1] - flock.count[0] - flock.count[1];
         assert_eq!(deaths, lost);
         assert!(shots >= lost * HIT_POINTS as usize);
     }
