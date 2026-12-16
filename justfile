@@ -16,9 +16,9 @@ check:
 fmt:
     cargo fmt
 
-# Open the ksim window
-run:
-    cargo run --release -p ksim-shell
+# Open the ksim window (e.g. `just run --random`)
+run *ARGS:
+    cargo run --release -p ksim-shell -- {{ARGS}}
 
 # Run one battle with no window (arguments pass through, e.g. --seed 3)
 battle *ARGS:
@@ -31,3 +31,7 @@ matrix *ARGS:
 # Time the simulation step at several fleet sizes
 bench *ARGS:
     cargo run --release -q -p ksim-run -- bench {{ARGS}}
+
+# Uneven battles scored by each candidate underdog formula
+underdog *ARGS:
+    cargo run --release -q -p ksim-run -- underdog {{ARGS}}

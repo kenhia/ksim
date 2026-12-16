@@ -1,9 +1,10 @@
 //! Headless runner: play battles without a window.
 //!
 //! ```text
-//! ksim-run battle [--seed N] [--per-side N] [--a NAME] [--b NAME]
+//! ksim-run battle [--seed N] [--per-side N] [--na N] [--nb N] [--a NAME] [--b NAME]
 //!                 [--fa NAME] [--fb NAME] [--rocks N] [--size WxH]
-//! ksim-run matrix [--seeds N] [--per-side N] [--rocks N] [--size WxH]
+//! ksim-run usage: ksim-run <battle|matrix|underdog|bench> [options] [--seeds N] [--per-side N] [--rocks N] [--size WxH]
+//! ksim-run underdog [--seeds N] [--small N] [--a NAME] [--b NAME]
 //! ksim-run bench  [--steps N]
 //! ```
 
@@ -19,10 +20,13 @@ usage: ksim-run <battle|matrix|bench> [options]
 
   battle   play one battle and print the result
            --seed N  --per-side N  --rocks N  --size WxH
+           --na N --nb N         fleet size for the left and right side
            --a NAME --b NAME     doctrine for the left and right side
            --fa NAME --fb NAME   formation for the left and right side
   matrix   every doctrine against every other, both sides, over many seeds
            --seeds N  --per-side N  --rocks N  --size WxH
+  underdog uneven battles, scored by each candidate formula
+           --seeds N  --small N (the smaller fleet)  --a NAME --b NAME
   bench    milliseconds per step at several fleet sizes (build with --release)
            --steps N
 
@@ -55,7 +59,7 @@ fn number<T: std::str::FromStr>(options: &Options, key: &str, default: T) -> Res
 
 fn base_config(options: &Options) -> Result<Config, String> {
     let mut cfg = Config {
-        per_side: number(options, "per-side", 700)?,
+        size: [number(options, "per-side", 700)?; 2],
         rocks: number(options, "rocks", 0)?,
         seed: number(options, "seed", 1)?,
         ..Config::default()
@@ -66,6 +70,9 @@ fn base_config(options: &Options) -> Result<Config, String> {
             .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
         (cfg.width, cfg.height) =
             parsed.ok_or_else(|| format!("`--size {size}` should look like 1024x768"))?;
+    }
+    for (key, slot) in [("na", 0), ("nb", 1)] {
+        cfg.size[slot] = number(options, key, cfg.size[slot])?;
     }
     for (key, slot) in [("a", 0), ("b", 1)] {
         if let Some(name) = options.get(key) {
@@ -119,13 +126,13 @@ fn battle(options: &Options) -> Result<(), String> {
         "left   {:<22} {:>6} of {} left",
         side(0),
         flock.count[0],
-        cfg.per_side
+        cfg.size[0]
     );
     println!(
         "right  {:<22} {:>6} of {} left",
         side(1),
         flock.count[1],
-        cfg.per_side
+        cfg.size[1]
     );
     println!(
         "field  {}x{}, {} rocks, seed {}",
@@ -147,6 +154,15 @@ fn battle(options: &Options) -> Result<(), String> {
         wall,
         wall * 1000.0 / steps.max(1.0)
     );
+    let tally = flock.tally();
+    println!("kills  left {}, right {}", tally.kills(0), tally.kills(1));
+    println!(
+        "score  left {:.0}% right {:.0}% by the square law; {:.0}% and {:.0}% by the linear law",
+        tally.square_share(0) * 100.0,
+        tally.square_share(1) * 100.0,
+        tally.linear_share(0) * 100.0,
+        tally.linear_share(1) * 100.0
+    );
     println!("check  {:016x}", flock.checksum());
     Ok(())
 }
@@ -154,7 +170,7 @@ fn battle(options: &Options) -> Result<(), String> {
 fn matrix(options: &Options) -> Result<(), String> {
     let seeds: u64 = number(options, "seeds", 8)?;
     let base = Config {
-        per_side: number(options, "per-side", 300)?,
+        size: [number(options, "per-side", 300)?; 2],
         ..base_config(options)?
     };
     let all = Doctrine::ALL;
@@ -198,7 +214,7 @@ fn matrix(options: &Options) -> Result<(), String> {
     println!(
         "{} battles, {} a side, {}x{}, {} rocks, {} seeds, {:.1} s",
         jobs.len(),
-        base.per_side,
+        base.size[0],
         base.width,
         base.height,
         base.rocks,
@@ -223,6 +239,95 @@ fn matrix(options: &Options) -> Result<(), String> {
         println!();
     }
     println!("\nleft side won {left_wins} of {decided} decided battles");
+    Ok(())
+}
+
+/// Uneven battles, scored by each candidate formula.
+///
+/// A formula is a good underdog score if two sides that fight equally well
+/// score even whatever their sizes. So play a doctrine against itself at
+/// several size ratios and see which formula stays near 50%.
+fn underdog(options: &Options) -> Result<(), String> {
+    let seeds: u64 = number(options, "seeds", 12)?;
+    let small: usize = number(options, "small", 150)?;
+    let ratios = [1.0, 1.25, 1.5, 2.0, 3.0, 5.0, 10.0];
+    let pairs: Vec<[Doctrine; 2]> = match (options.get("a"), options.get("b")) {
+        (None, None) => Doctrine::ALL.into_iter().map(|d| [d, d]).collect(),
+        _ => vec![base_config(options)?.doctrine],
+    };
+
+    println!(
+        "{small} drones on the small side; each ratio is played {} times, half with the small",
+        seeds * 2
+    );
+    println!("side on the left. The field grows with the fleets so crowding stays constant.");
+    println!("First doctrine named is the small side's.\n");
+    println!("  survivors  what the big side had left, and what the square law predicts");
+    println!("  linear     the small side's score by kills against losses (50% = fought evenly)");
+    println!("  square     the small side's score by the square law       (50% = fought evenly)");
+    println!("  exponent   the law that would call the battle even: 1 = linear, 2 = square\n");
+
+    for pair in pairs {
+        println!("{} (small) against {} (big)", pair[0].name, pair[1].name);
+        println!(
+            "{:>6} {:>10} {:>9} {:>10} {:>10} {:>8} {:>8} {:>9}",
+            "ratio", "sizes", "big wins", "survivors", "predicted", "linear", "square", "exponent"
+        );
+        for ratio in ratios {
+            let big = (small as f64 * ratio).round() as usize;
+            let mut jobs = Vec::new();
+            for seed in 0..seeds {
+                jobs.push((seed, 0usize));
+                jobs.push((seed, 1usize));
+            }
+            let tallies = par_map(&jobs, |&(seed, small_side)| {
+                let mut size = [big; 2];
+                size[small_side] = small;
+                let mut doctrine = [pair[1]; 2];
+                doctrine[small_side] = pair[0];
+                let s = ((small + big) as f32 / 1400.0).sqrt();
+                let cfg = Config {
+                    size,
+                    doctrine,
+                    width: 1024.0 * s,
+                    height: 768.0 * s,
+                    seed,
+                    ..Config::default()
+                };
+                let mut flock = Flock::new(&cfg);
+                flock.run();
+                (flock.tally(), small_side)
+            });
+
+            let n = tallies.len() as f64;
+            let mean = |f: &dyn Fn(&(ksim_flock::Tally, usize)) -> f64| {
+                tallies.iter().map(f).sum::<f64>() / n
+            };
+            let big_wins = tallies
+                .iter()
+                .filter(|(t, s)| t.left[1 - s] > t.left[*s])
+                .count();
+            let mut exponents: Vec<f64> =
+                tallies.iter().filter_map(|(t, _)| t.exponent()).collect();
+            exponents.sort_by(f64::total_cmp);
+            let exponent = match exponents.len() {
+                0 => "-".to_string(),
+                len => format!("{:.2}", exponents[len / 2]),
+            };
+            println!(
+                "{:>6} {:>10} {:>9} {:>10.0} {:>10.0} {:>7.0}% {:>7.0}% {:>9}",
+                format!("{ratio}:1"),
+                format!("{small}v{big}"),
+                format!("{big_wins}/{}", tallies.len()),
+                mean(&|(t, s)| t.left[1 - s] as f64),
+                tallies[0].0.square_law_survivors(),
+                mean(&|(t, s)| t.linear_share(*s)) * 100.0,
+                mean(&|(t, s)| t.square_share(*s)) * 100.0,
+                exponent,
+            );
+        }
+        println!();
+    }
     Ok(())
 }
 
@@ -266,7 +371,7 @@ fn bench(options: &Options) -> Result<(), String> {
         for &per_side in sizes {
             let s = scale(per_side);
             let cfg = Config {
-                per_side,
+                size: [per_side; 2],
                 width: 1024.0 * s,
                 height: 768.0 * s,
                 ..Config::default()
@@ -294,6 +399,7 @@ fn main() -> ExitCode {
     let result = parse_options(rest).and_then(|options| match command.as_str() {
         "battle" => battle(&options),
         "matrix" => matrix(&options),
+        "underdog" => underdog(&options),
         "bench" => bench(&options),
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
@@ -333,7 +439,9 @@ mod tests {
             "9",
         ]))
         .unwrap();
-        assert_eq!((cfg.per_side, cfg.seed), (50, 9));
+        assert_eq!((cfg.size, cfg.seed), ([50, 50], 9));
+        let uneven = base_config(&options(&["--per-side", "50", "--nb", "80"])).unwrap();
+        assert_eq!(uneven.size, [50, 80]);
         assert_eq!((cfg.width, cfg.height), (640.0, 480.0));
         assert_eq!(cfg.doctrine[0], Doctrine::PHALANX);
         assert_eq!(cfg.formation[1], Formation::Ring);

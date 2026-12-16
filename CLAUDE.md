@@ -84,8 +84,8 @@ single-threaded.
 - `just check` is the gate: `cargo fmt --check`, clippy with warnings as
   errors, `cargo test`. Extend it; do not weaken it.
 - The toolchain is pinned in `rust-toolchain.toml`, mirrored from treecat.
-- `just run` opens the window; `just battle`, `just matrix` and `just bench`
-  run headless. `ksim --exit-after 9 --screenshot f.png --at 7` runs the window
+- `just run` opens the window (`just run --random` for varied battles);
+  `just battle`, `just matrix`, `just underdog` and `just bench` run headless. `ksim --exit-after 9 --screenshot f.png --at 7` runs the window
   unattended and saves a frame, which is how to check it over ssh (on komarchy
   set `XDG_RUNTIME_DIR` and `WAYLAND_DISPLAY` first).
 - The dev profile is optimised (`opt-level = 2`) because an unoptimised
@@ -119,4 +119,7 @@ single-threaded.
 - **A battle's result is the same on both machines** for the same seed and
   settings (`ksim-run battle` prints a checksum). Keep it that way: no
   platform-dependent maths in a sim crate.
+- **The window keeps `Setup` (what the controls say, Random included) apart
+  from `Config` (one concrete battle).** Random never reaches `ksim-flock`;
+  every random pick is a function of the battle seed.
 - This is a public repo: no host addresses, tailnet names or tokens in it.

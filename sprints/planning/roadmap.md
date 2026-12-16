@@ -5,8 +5,8 @@
 
 ## Now
 
-- Nothing in flight. Sprint 001 (flocking combat running natively on both
-  machines) is done; see `sprints/001-flocking-combat-native.md`.
+- Nothing in flight. Sprints 001 (native port) and 002 (varied battles,
+  unequal fleets, session stats) are done; see `sprints/`.
 
 ## Next
 

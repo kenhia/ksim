@@ -39,8 +39,10 @@ This repo uses the [kprojects](https://github.com/kenhia/kprojects) harness.
 just          # list recipes
 just check    # format check, clippy, tests
 just run      # open the window (Space pauses, R restarts)
+just run --random   # ...with random doctrines, formations, sizes and rocks
 just battle   # one battle, no window
 just matrix   # which doctrine beats which
+just underdog # how uneven battles score
 just bench    # step time at several fleet sizes
 ```
 
