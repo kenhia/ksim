@@ -5,19 +5,23 @@
 
 ## Now
 
-- **001 — flocking combat running natively.** Port the POC's rules into
-  `ksim-flock` as a headless core, with a mirror-match fairness test and a
-  benchmark. Add the window shell (winit + wgpu, instanced drawing, egui
-  controls) and run it on both target machines.
+- Nothing in flight. Sprint 001 (flocking combat running natively on both
+  machines) is done; see `sprints/001-flocking-combat-native.md`.
 
 ## Next
 
 - Decide the project's single home machine and deploy with `knarr` (after
   Ken's Christmas 2026 trip; until then there are two working clones).
-- Scale: multithread the step, measure drones-at-60-fps on each machine, and
-  only then decide whether GPU compute is worth it.
-- Balance: make retreat and flanking pay for themselves, using headless
-  doctrine-versus-doctrine sweeps.
+- Scale: multithread the step. Single-threaded it costs about 1.4 ms per
+  1,000 drones a side at prototype crowding, so 60 fps ends near 6,000 a side.
+  The step already writes to a second buffer, so the per-drone loop can be
+  split across threads; damage needs a per-drone "fired at" output first. Only
+  after that decide whether GPU compute is worth it.
+- Balance: Phalanx loses to Pincer 0 of 16 and Skirmish wins little, so
+  retreat and tight formation do not yet pay for themselves. `just matrix` is
+  the tool for this.
+- Shell polish: zoom and pan, and a camera that follows the fight on large
+  fields.
 
 ## Later / Ideas
 

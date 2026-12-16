@@ -13,8 +13,14 @@ try it.
 
 ## Status
 
-A fresh scaffold. The workspace builds and holds one empty crate,
-`ksim-flock`. The Rust port of the prototype has not started.
+The flocking combat sim runs natively on Windows and Linux. The step is
+single-threaded for now and holds 60 fps to roughly 6,000 drones a side.
+
+| Crate | What it is |
+|---|---|
+| `ksim-flock` | The rules. No dependencies, no window, deterministic from a seed. |
+| `ksim-run` | Headless battles, a doctrine-versus-doctrine table, a benchmark. |
+| `ksim-shell` | The window (binary `ksim`): GPU drawing and controls. |
 
 ## Plan
 
@@ -32,6 +38,10 @@ This repo uses the [kprojects](https://github.com/kenhia/kprojects) harness.
 ```sh
 just          # list recipes
 just check    # format check, clippy, tests
+just run      # open the window (Space pauses, R restarts)
+just battle   # one battle, no window
+just matrix   # which doctrine beats which
+just bench    # step time at several fleet sizes
 ```
 
 ## License
