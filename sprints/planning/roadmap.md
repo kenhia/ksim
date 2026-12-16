@@ -5,18 +5,19 @@
 
 ## Now
 
-- Nothing in flight. Sprints 001 (native port) and 002 (varied battles,
-  unequal fleets, session stats) are done; see `sprints/`.
+- Nothing in flight. Sprints 001 (native port), 002 (varied battles, unequal
+  fleets, session stats) and 003 (multithreaded step) are done; see
+  `sprints/`.
 
 ## Next
 
 - Decide the project's single home machine and deploy with `knarr` (after
   Ken's Christmas 2026 trip; until then there are two working clones).
-- Scale: multithread the step. Single-threaded it costs about 1.4 ms per
-  1,000 drones a side at prototype crowding, so 60 fps ends near 6,000 a side.
-  The step already writes to a second buffer, so the per-drone loop can be
-  split across threads; damage needs a per-drone "fired at" output first. Only
-  after that decide whether GPU compute is worth it.
+- Rocks: asteroid flows, rocks that collide and break up, static barriers
+  (korg 5488).
+- Drawing is now the limit at large fleets, not the step: tracers and
+  explosions are drawn on the CPU (korg 5492). GPU compute for the step is
+  not needed: it fits a 60 fps frame at 50,000 a side.
 - Balance: Phalanx loses to Pincer 0 of 16 and Skirmish wins little, so
   retreat and tight formation do not yet pay for themselves. `just matrix` is
   the tool for this.
