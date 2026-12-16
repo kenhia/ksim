@@ -91,7 +91,7 @@ prototype. Balance is not part of this sprint.
 | komarchy | Radeon (RADV Renoir) | 1890×1018, tiled | 2,200 | 60 fps |
 
 Each was a nine-second unattended run with a saved frame that was looked at.
-Nobody has yet watched it live or used the controls by hand on either machine;
+Ken then ran it by hand on both;
 see Follow-ups.
 
 **Step time** (release build, one thread, milliseconds per step; 16.7 ms is
@@ -133,8 +133,12 @@ the GPU: komarchy has 16 hardware threads sitting idle.
 
 ## Follow-ups
 
-- **Ken has not watched it yet.** The acceptance for 5480 says he watches it
-  on each machine. `just run` on cleo and on komarchy.
+- Ken watched it on both machines. Early observation, not yet measured: a
+  noticeable slowdown at the start of a battle with 5,000 or more a side,
+  which fits the benchmark. No tuning yet.
+- Filed for later sprints: random doctrine and formation (korg 5483), random
+  rock count (5484), unequal fleet sizes (5485), session stats with an
+  underdog score (5486).
 - Multithread the step — on the roadmap under Next, with the numbers above as
   the baseline.
 - Balance — Phalanx never beats Pincer; on the roadmap.
