@@ -1,0 +1,16 @@
+[package]
+name = "ksim-shell"
+description = "The ksim window: runs a sim, draws it on the GPU, and hosts its controls."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "ksim"
+path = "src/main.rs"
+
+[dependencies]
+ksim-flock = { path = "../ksim-flock" }
+eframe = "0.38"
+bytemuck = { version = "1", features = ["derive"] }
