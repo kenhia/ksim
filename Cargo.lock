@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "ksim-flock"
 version = "0.1.0"
+
+[[package]]
+name = "ksim-run"
+version = "0.1.0"
+dependencies = [
+ "ksim-flock",
+]

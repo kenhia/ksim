@@ -234,6 +234,13 @@ pub struct Flock {
     cell_start: Vec<u32>,
     cell_cursor: Vec<u32>,
     cell_items: Vec<u32>,
+    // Copies of position, velocity and team in cell order, so a neighbour
+    // scan reads memory in sequence. Same values as the arrays above.
+    gx: Vec<f32>,
+    gy: Vec<f32>,
+    gvx: Vec<f32>,
+    gvy: Vec<f32>,
+    gteam: Vec<u8>,
 }
 
 /// Unit vector and length; a zero vector yields a zero direction, not NaN.
@@ -300,6 +307,11 @@ impl Flock {
             cell_start: vec![0; cols * rows + 1],
             cell_cursor: vec![0; cols * rows],
             cell_items: vec![0; n],
+            gx: vec![0.0; n],
+            gy: vec![0.0; n],
+            gvx: vec![0.0; n],
+            gvy: vec![0.0; n],
+            gteam: vec![0; n],
         };
 
         for i in 0..n {
@@ -408,7 +420,13 @@ impl Flock {
         for i in 0..self.px.len() {
             if self.alive[i] {
                 let c = self.cell_of[i] as usize;
-                self.cell_items[self.cell_cursor[c] as usize] = i as u32;
+                let slot = self.cell_cursor[c] as usize;
+                self.cell_items[slot] = i as u32;
+                self.gx[slot] = self.px[i];
+                self.gy[slot] = self.py[i];
+                self.gvx[slot] = self.vx[i];
+                self.gvy[slot] = self.vy[i];
+                self.gteam[slot] = self.team[i];
                 self.cell_cursor[c] += 1;
             }
         }
@@ -485,34 +503,35 @@ impl Flock {
                         self.cell_start[cc] as usize,
                         self.cell_start[cc + 1] as usize,
                     );
-                    for &item in &self.cell_items[lo..hi] {
-                        let j = item as usize;
+                    for k in lo..hi {
+                        let j = self.cell_items[k] as usize;
                         if j == i {
                             continue;
                         }
-                        let (dx, dy) = (self.px[j] - x, self.py[j] - y);
+                        let (dx, dy) = (self.gx[k] - x, self.gy[k] - y);
                         let d2 = dx * dx + dy * dy;
                         if d2 > SIGHT2 {
                             continue;
                         }
-                        let dist = d2.sqrt();
-                        if d2 < SEPARATION2 && dist > 0.01 {
+                        // The square root is only needed up close or for an enemy.
+                        if d2 < SEPARATION2 && d2 > 0.0001 {
+                            let dist = d2.sqrt();
                             let f = (1.0 - dist / SEPARATION) / dist;
                             sep_x -= dx * f;
                             sep_y -= dy * f;
                         }
-                        if self.team[j] as usize == t {
+                        if self.gteam[k] as usize == t {
                             friends += 1;
-                            ali_x += self.vx[j];
-                            ali_y += self.vy[j];
-                            coh_x += self.px[j];
-                            coh_y += self.py[j];
+                            ali_x += self.gvx[k];
+                            ali_y += self.gvy[k];
+                            coh_x += self.gx[k];
+                            coh_y += self.gy[k];
                             continue;
                         }
                         enemies += 1;
-                        ex += self.px[j];
-                        ey += self.py[j];
-                        let dist = dist.max(1e-6);
+                        ex += self.gx[k];
+                        ey += self.gy[k];
+                        let dist = d2.sqrt().max(1e-6);
                         // Prefer targets ahead of the nose over ones merely close.
                         let score = d2 * (1.7 - (hx * dx + hy * dy) / dist);
                         if score < best_score {
@@ -521,7 +540,7 @@ impl Flock {
                             target = Some(j);
                         }
                         if d2 < threat_d2 {
-                            let (ehx, ehy, _) = unit(self.vx[j], self.vy[j]);
+                            let (ehx, ehy, _) = unit(self.gvx[k], self.gvy[k]);
                             if (ehx * -dx + ehy * -dy) / dist > THREAT_ARC {
                                 threat_d2 = d2;
                                 let side = if ehy * dx - ehx * dy >= 0.0 {
