@@ -1,0 +1,5 @@
+[toolchain]
+# Mirrored from treecat (which mirrors kquiver and krcmd): a concrete pin, not
+# `stable`. Moving it is the fleet's update cycle, not a one-line edit.
+channel = "1.98.0"
+components = ["rustfmt", "clippy"]

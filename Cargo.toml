@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/kenhia/ksim"
+
+[profile.dev]
+# A simulation is unwatchable unoptimised; keep debug info, turn on the optimiser.
+opt-level = 2

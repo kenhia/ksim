@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Swarm combat POC</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #070a10; overflow: hidden;
+    font: 13px/1.3 system-ui, "Segoe UI", sans-serif; color: #c9d1de; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #hud { position: fixed; top: 0; left: 0; right: 0; display: flex; gap: 14px;
+    align-items: center; padding: 8px 12px; background: rgba(7,10,16,.72);
+    border-bottom: 1px solid #1b2230; flex-wrap: wrap; }
+  .side { display: flex; align-items: center; gap: 6px; }
+  .count { font-variant-numeric: tabular-nums; font-weight: 600; min-width: 3.2em; }
+  .a { color: #ffb454; } .b { color: #4fd6ff; }
+  #mid { display: flex; align-items: center; gap: 8px; margin: 0 auto; }
+  select, button, input { font: inherit; color: inherit; background: #121824;
+    border: 1px solid #2a3446; border-radius: 4px; padding: 3px 7px; }
+  button { cursor: pointer; } button:hover { background: #1a2333; }
+  input[type=range] { padding: 0; width: 110px; }
+  #balance { position: fixed; left: 0; right: 0; bottom: 0; height: 5px; background: #4fd6ff; }
+  #balance div { height: 100%; background: #ffb454; width: 50%; }
+  #banner { position: fixed; left: 0; right: 0; top: 42%; text-align: center;
+    font-size: 34px; font-weight: 700; letter-spacing: .04em; pointer-events: none;
+    text-shadow: 0 0 18px #000; }
+  #banner small { display: block; font-size: 14px; font-weight: 400; color: #9aa6b8; }
+  #stats { position: fixed; right: 10px; bottom: 12px; color: #6f7b8e;
+    font-variant-numeric: tabular-nums; text-align: right; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud">
+  <div class="side a"><span class="count" id="ca">0</span>
+    <select id="da" aria-label="Amber doctrine"></select>
+    <select id="fa" aria-label="Amber formation"></select></div>
+  <div id="mid">
+    <label>per side <input id="n" type="range" min="100" max="6000" step="100"></label>
+    <span id="nv" class="count"></span>
+    <label>rocks <input id="rocks" type="range" min="0" max="12" step="1" value="5" style="width:70px"></label>
+    <button id="restart" title="R">Restart</button>
+    <button id="pause" title="Space">Pause</button>
+    <select id="speed" aria-label="Speed">
+      <option value="1">1×</option><option value="2">2×</option><option value="4">4×</option>
+    </select>
+  </div>
+  <div class="side b"><select id="fb" aria-label="Cyan formation"></select>
+    <select id="db" aria-label="Cyan doctrine"></select>
+    <span class="count" id="cb" style="text-align:right">0</span></div>
+</div>
+<div id="banner"></div>
+<div id="stats"></div>
+<div id="balance"><div id="bal"></div></div>
+<script>
+"use strict";
+// ---------- tunables ----------
+const CELL = 48;            // spatial hash cell = perception radius
+const R2 = CELL * CELL;
+const SEP = 13, SEP2 = SEP * SEP;
+const RANGE = 44, RANGE2 = RANGE * RANGE;   // weapon range (<= CELL)
+const THREAT2 = (RANGE * 1.3) ** 2;
+const ARC = 0.92;          // cos of half firing arc (~23 degrees)
+const COOLDOWN = 0.55;      // seconds between shots
+const HP = 6;
+const MAXS = 95, MINS = 45; // px/s; drones cannot stop, like aircraft
+const MAXA = 260;           // px/s^2 steering authority
+const LEAD = 0.25;          // seconds of target lead when pursuing
+const NEIGHBOR_CAP = 100000;
+const DT = 1 / 60;
+const MAXN = 12000;
+
+// Doctrine: how a side weighs the same rules.
+//  nerve = how badly outnumbered locally before a drone breaks off to regroup
+//  flank = how wide the two wings swing on approach
+const DOCTRINES = {
+  Swarm:    { coh: 0.5, ali: 0.6, sep: 1.6, atk: 1.4, nerve: 3.0, flank: 0.0, speed: 1.00 },
+  Phalanx:  { coh: 1.3, ali: 1.2, sep: 1.3, atk: 0.9, nerve: 1.6, flank: 0.0, speed: 0.88 },
+  Pincer:   { coh: 0.8, ali: 1.0, sep: 1.4, atk: 1.2, nerve: 1.9, flank: 1.0, speed: 1.00 },
+  Skirmish: { coh: 0.9, ali: 0.9, sep: 1.5, atk: 1.2, nerve: 1.0, flank: 0.4, speed: 1.08 },
+};
+const COLORS = ["#ffb454", "#4fd6ff"];
+const TRACER = ["rgba(255,226,170,.9)", "rgba(190,240,255,.9)"];
+const NAMES = ["Amber", "Cyan"];
+
+// ---------- state (structure of arrays) ----------
+const px = new Float32Array(MAXN), py = new Float32Array(MAXN);
+const vx = new Float32Array(MAXN), vy = new Float32Array(MAXN);
+const hp = new Float32Array(MAXN), cd = new Float32Array(MAXN), dmg = new Float32Array(MAXN);
+const team = new Uint8Array(MAXN), alive = new Uint8Array(MAXN);
+const wing = new Float32Array(MAXN);       // -1 or +1: which flank this drone takes
+const cellOf = new Int32Array(MAXN), items = new Int32Array(MAXN);
+let cols = 1, rows = 1, start = new Int32Array(2), cursor = new Int32Array(1);
+let n = 0, perSide = 0, W = 0, H = 0;
+const count = [0, 0], doc = [DOCTRINES.Swarm, DOCTRINES.Pincer];
+let simTime = 0, stepNo = 0, over = false, paused = false, generation = 0;
+
+const TR_MAX = 4000;
+const tr = new Float32Array(TR_MAX * 4), trTeam = new Uint8Array(TR_MAX); let trN = 0;
+const BOOM_MAX = 500;
+const bx = new Float32Array(BOOM_MAX), by = new Float32Array(BOOM_MAX),
+      bAge = new Float32Array(BOOM_MAX).fill(9), bTeam = new Uint8Array(BOOM_MAX); let bNext = 0;
+const hist = [[], []];
+
+// ---------- dom ----------
+const $ = id => document.getElementById(id);
+const canvas = $("c"), ctx = canvas.getContext("2d", { alpha: false });
+for (const [sel, def] of [[$("da"), "Swarm"], [$("db"), "Pincer"]]) {
+  for (const k of Object.keys(DOCTRINES)) sel.add(new Option(k, k));
+  sel.value = def;
+}
+const FORMATIONS = ["Block", "Wall", "Wedge", "Column", "Wings", "Squadrons", "Scatter", "Ring", "Core"];
+for (const [sel, def] of [[$("fa"), "Wedge"], [$("fb"), "Squadrons"]]) {
+  for (const k of FORMATIONS) sel.add(new Option(k, k));
+  sel.value = def; sel.onchange = () => restart();
+}
+$("rocks").oninput = e => setRocks(+e.target.value);
+$("da").onchange = e => doc[0] = DOCTRINES[e.target.value];
+$("db").onchange = e => doc[1] = DOCTRINES[e.target.value];
+$("n").oninput = e => { $("nv").textContent = e.target.value; };
+$("n").onchange = () => restart();
+$("restart").onclick = () => restart();
+$("pause").onclick = togglePause;
+addEventListener("keydown", e => {
+  if (e.target.tagName === "SELECT" || e.target.tagName === "INPUT") return;
+  if (e.code === "Space") { e.preventDefault(); togglePause(); }
+  if (e.code === "KeyR") restart();
+});
+function togglePause() { paused = !paused; $("pause").textContent = paused ? "Resume" : "Pause"; }
+
+function resize() {
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  cols = Math.max(1, Math.ceil(W / CELL)); rows = Math.max(1, Math.ceil(H / CELL));
+  start = new Int32Array(cols * rows + 1); cursor = new Int32Array(cols * rows);
+  ctx.fillStyle = "#070a10"; ctx.fillRect(0, 0, W, H);
+}
+addEventListener("resize", resize);
+
+// ---------- obstacles: drifting rocks that block movement and line of fire ----------
+const rocks = [];
+function setRocks(k) {
+  rocks.length = Math.min(rocks.length, k);
+  while (rocks.length < k) {
+    const a = Math.random() * 6.2832, s = 8 + Math.random() * 16;
+    rocks.push({
+      x: W * (0.3 + 0.4 * Math.random()), y: H * (0.15 + 0.7 * Math.random()),
+      vx: Math.cos(a) * s, vy: Math.sin(a) * s, r: 22 + Math.random() * 40,
+      rot: Math.random() * 6.28, spin: (Math.random() - 0.5) * 0.4,
+      shape: Array.from({ length: 11 }, () => 0.78 + Math.random() * 0.27),
+    });
+  }
+}
+function shotBlocked(x1, y1, x2, y2) {
+  const sx = x2 - x1, sy = y2 - y1, len2 = sx * sx + sy * sy || 1;
+  for (let q = 0; q < rocks.length; q++) {
+    const o = rocks[q];
+    let u = ((o.x - x1) * sx + (o.y - y1) * sy) / len2;
+    u = u < 0 ? 0 : u > 1 ? 1 : u;
+    const dx = x1 + sx * u - o.x, dy = y1 + sy * u - o.y;
+    if (dx * dx + dy * dy < o.r * o.r * 0.85) return true;
+  }
+  return false;
+}
+
+// ---------- starting formations ----------
+// u = depth from own edge toward the enemy (0..1 of width), v = 0..1 down the field
+function place(i, t, f) {
+  const r = Math.random, k = i >> 1, top = 56, fh = H - top - 24;
+  let u = 0, v = 0, polar = 0;
+  switch (f) {
+    case "Wall":   u = 0.15 + 0.05 * r(); v = 0.03 + 0.94 * r(); break;
+    case "Column": u = 0.02 + 0.40 * r(); v = 0.43 + 0.14 * r(); break;
+    case "Wedge": { const d = Math.sqrt(r()); u = 0.32 - 0.28 * d; v = 0.5 + (r() - 0.5) * d * 0.9; break; }
+    case "Wings": {  // matches the flank side each drone takes under a flanking doctrine
+      const low = ((k & 1) === 1) !== (t === 1);
+      u = 0.05 + 0.22 * r(); v = (low ? 0.78 : 0.04) + 0.18 * r(); break;
+    }
+    case "Squadrons": { const j = k % 5;
+      u = 0.08 + (j & 1) * 0.13 + (r() - 0.5) * 0.09; v = (j + 0.5) / 5 + (r() - 0.5) * 0.13; break; }
+    case "Scatter": u = 0.02 + 0.43 * r(); v = 0.03 + 0.94 * r(); break;
+    case "Ring": polar = 1; break;
+    case "Core": polar = 2; break;
+    default: u = 0.03 + 0.17 * r(); v = 0.08 + 0.84 * r();
+  }
+  if (polar) {
+    const a = r() * 6.2832, ca = Math.cos(a), sa = Math.sin(a);
+    const m = polar === 1 ? 0.42 + 0.05 * r() : Math.sqrt(r()) * 0.15;
+    px[i] = W / 2 + ca * m * W; py[i] = top + fh / 2 + sa * m * fh;
+    const dir = polar === 1 ? -1 : 1;      // ring flies inward, core bursts outward
+    vx[i] = ca * dir * MINS; vy[i] = sa * dir * MINS;
+  } else {
+    px[i] = (t ? 1 - u : u) * W; py[i] = top + v * fh;
+    vx[i] = (t ? -1 : 1) * MINS; vy[i] = (r() - 0.5) * 20;
+  }
+}
+
+function restart() {
+  generation++;
+  const form = [$("fa").value, $("fb").value];
+  perSide = Math.min(+$("n").value, MAXN / 2);
+  n = perSide * 2; count[0] = count[1] = perSide;
+  for (let i = 0; i < n; i++) {
+    const t = i & 1;                       // interleave teams: no index-order advantage
+    team[i] = t; alive[i] = 1; hp[i] = HP; dmg[i] = 0;
+    cd[i] = Math.random() * COOLDOWN;
+    wing[i] = (i & 2) ? 1 : -1;
+    place(i, t, form[t]);
+  }
+  simTime = 0; stepNo = 0; over = false; trN = 0; bAge.fill(9);
+  hist[0].length = hist[1].length = 0;
+  $("banner").textContent = "";
+  ctx.fillStyle = "#070a10"; ctx.fillRect(0, 0, W, H);
+}
+
+// ---------- simulation ----------
+const cX = [0, 0], cY = [0, 0];
+function step() {
+  for (let q = 0; q < rocks.length; q++) {   // rocks drift and wrap around the field
+    const o = rocks[q], m = o.r + 12;
+    o.x += o.vx * DT; o.y += o.vy * DT; o.rot += o.spin * DT;
+    if (o.x > W + m) o.x = -m; else if (o.x < -m) o.x = W + m;
+    if (o.y > H + m) o.y = -m; else if (o.y < -m) o.y = H + m;
+  }
+  // fleet centroids (the only global knowledge a drone has)
+  cX[0] = cX[1] = cY[0] = cY[1] = 0;
+  for (let i = 0; i < n; i++) if (alive[i]) { cX[team[i]] += px[i]; cY[team[i]] += py[i]; }
+  for (let t = 0; t < 2; t++) { const c = count[t] || 1; cX[t] /= c; cY[t] /= c; }
+
+  // spatial hash via counting sort
+  start.fill(0);
+  for (let i = 0; i < n; i++) {
+    if (!alive[i]) continue;
+    let gx = (px[i] / CELL) | 0, gy = (py[i] / CELL) | 0;
+    if (gx < 0) gx = 0; else if (gx >= cols) gx = cols - 1;
+    if (gy < 0) gy = 0; else if (gy >= rows) gy = rows - 1;
+    const c = gy * cols + gx; cellOf[i] = c; start[c + 1]++;
+  }
+  for (let c = 0; c < cols * rows; c++) { start[c + 1] += start[c]; cursor[c] = start[c]; }
+  for (let i = 0; i < n; i++) if (alive[i]) items[cursor[cellOf[i]]++] = i;
+
+  for (let i = 0; i < n; i++) {
+    if (!alive[i]) continue;
+    const t = team[i], d = doc[t], x = px[i], y = py[i];
+    const c = cellOf[i], gx = c % cols, gy = (c / cols) | 0;
+    let sepX = 0, sepY = 0, aliX = 0, aliY = 0, cohX = 0, cohY = 0, nf = 0;
+    let ex = 0, ey = 0, ne = 0, best = -1, bestD2 = R2, bestScore = 1e9, seen = 0;
+    let thX = 0, thY = 0, thSide = 0, thD2 = THREAT2;   // nearest enemy with its nose on me
+    const sp0 = Math.hypot(vx[i], vy[i]) || 1, hx = vx[i] / sp0, hy = vy[i] / sp0;
+
+    scan:
+    for (let yy = gy - 1; yy <= gy + 1; yy++) {
+      if (yy < 0 || yy >= rows) continue;
+      for (let xx = gx - 1; xx <= gx + 1; xx++) {
+        if (xx < 0 || xx >= cols) continue;
+        const cc = yy * cols + xx;
+        for (let k = start[cc], end = start[cc + 1]; k < end; k++) {
+          const j = items[k]; if (j === i) continue;
+          const dx = px[j] - x, dy = py[j] - y, d2 = dx * dx + dy * dy;
+          if (d2 > R2) continue;
+          if (d2 < SEP2 && d2 > 0.0001) {      // nobody overlaps, friend or foe
+            const dd = Math.sqrt(d2), f = (1 - dd / SEP) / dd;
+            sepX -= dx * f; sepY -= dy * f;
+          }
+          if (team[j] === t) {
+            nf++; aliX += vx[j]; aliY += vy[j]; cohX += px[j]; cohY += py[j];
+          } else {
+            ne++; ex += px[j]; ey += py[j];
+            const dd = Math.sqrt(d2) || 1;
+            // prefer targets ahead of the nose over ones merely close
+            const score = d2 * (1.7 - (hx * dx + hy * dy) / dd);
+            if (score < bestScore) { bestScore = score; bestD2 = d2; best = j; }
+            if (d2 < thD2) {
+              const es = Math.hypot(vx[j], vy[j]) || 1, ehx = vx[j] / es, ehy = vy[j] / es;
+              if ((ehx * -dx + ehy * -dy) / dd > 0.8) {
+                thD2 = d2; thX = ehx; thY = ehy; thSide = (ehy * dx - ehx * dy) >= 0 ? 1 : -1;
+              }
+            }
+          }
+          if (++seen >= NEIGHBOR_CAP) break scan;
+        }
+      }
+    }
+
+    // steering: a weighted sum of unit-ish direction vectors
+    let sx = 0, sy = 0;
+    if (nf > 0) {
+      sx += (aliX / nf - vx[i]) / MAXS * d.ali + (cohX / nf - x) / CELL * d.coh;
+      sy += (aliY / nf - vy[i]) / MAXS * d.ali + (cohY / nf - y) / CELL * d.coh;
+    }
+    if (thSide !== 0) {                    // someone is lined up on me: break across their nose
+      sx += -thY * thSide * 1.1; sy += thX * thSide * 1.1;
+    }
+
+    if (ne > 0) {
+      const lastStand = count[t] < perSide * 0.06;
+      if (!lastStand && ne > d.nerve * (nf + 1)) {
+        // outnumbered here: break off, fall back on the fleet
+        let ax = x - ex / ne, ay = y - ey / ne, al = Math.hypot(ax, ay) || 1;
+        let hxm = cX[t] - x, hym = cY[t] - y, hl = Math.hypot(hxm, hym) || 1;
+        sx += ax / al * 1.3 + hxm / hl * 0.7; sy += ay / al * 1.3 + hym / hl * 0.7;
+      } else {
+        // pursue the nearest enemy, leading it
+        let tx = px[best] + vx[best] * LEAD - x, ty = py[best] + vy[best] * LEAD - y;
+        const tl = Math.hypot(tx, ty) || 1;
+        sx += tx / tl * d.atk; sy += ty / tl * d.atk;
+      }
+      // fire: needs cooldown, range, and the enemy inside the nose arc
+      if (cd[i] <= 0 && bestD2 < RANGE2) {
+        const dx = px[best] - x, dy = py[best] - y, dd = Math.sqrt(bestD2) || 1;
+        if ((hx * dx + hy * dy) / dd > ARC && !shotBlocked(x, y, px[best], py[best])) {
+          dmg[best] += 1; cd[i] = COOLDOWN * (0.8 + Math.random() * 0.4);
+          if (trN < TR_MAX) {
+            const o = trN * 4; tr[o] = x; tr[o + 1] = y; tr[o + 2] = px[best]; tr[o + 3] = py[best];
+            trTeam[trN++] = t;
+          }
+        }
+      }
+    } else {
+      // nothing in sight: head for the enemy fleet, wings swinging wide
+      const e = 1 - t, axx = cX[e] - cX[t], axy = cY[e] - cY[t], dist = Math.hypot(axx, axy) || 1;
+      const off = wing[i] * d.flank * Math.min(H * 0.45, dist * 0.6);
+      const ox = cX[e] + (-axy / dist) * off - x, oy = cY[e] + (axx / dist) * off - y;
+      const ol = Math.hypot(ox, oy) || 1;
+      sx += ox / ol * 0.6; sy += oy / ol * 0.6;
+    }
+    cd[i] -= DT;
+
+    // soft walls
+    const M = 36;
+    if (x < M) sx += (M - x) / M * 2; else if (x > W - M) sx -= (x - (W - M)) / M * 2;
+    if (y < M + 40) sy += (M + 40 - y) / M * 2; else if (y > H - M) sy -= (y - (H - M)) / M * 2;
+
+    let sl = Math.hypot(sx, sy);
+    if (sl > 1) { sx /= sl; sy /= sl; }
+    // separation is added after the clamp so intent can never squeeze drones together
+    sx += sepX * d.sep; sy += sepY * d.sep;
+    for (let q = 0; q < rocks.length; q++) {   // steer around rocks, looking a little ahead
+      const o = rocks[q], reach = o.r + 28;
+      const dx = x + vx[i] * 0.3 - o.x, dy = y + vy[i] * 0.3 - o.y, d2 = dx * dx + dy * dy;
+      if (d2 < reach * reach) {
+        const dd = Math.sqrt(d2) || 1, f = (reach - dd) / 28 * 2.5;
+        sx += dx / dd * f; sy += dy / dd * f;
+      }
+    }
+    sl = Math.hypot(sx, sy);
+    if (sl > 2.2) { sx *= 2.2 / sl; sy *= 2.2 / sl; }
+    let nvx = vx[i] + sx * MAXA * DT, nvy = vy[i] + sy * MAXA * DT;
+    const sp = Math.hypot(nvx, nvy) || 1, max = MAXS * d.speed;
+    if (sp > max) { nvx *= max / sp; nvy *= max / sp; }
+    else if (sp < MINS) { nvx *= MINS / sp; nvy *= MINS / sp; }
+    let nx = x + nvx * DT, ny = y + nvy * DT;
+    for (let q = 0; q < rocks.length; q++) {   // rocks are solid
+      const o = rocks[q], dx = nx - o.x, dy = ny - o.y, d2 = dx * dx + dy * dy;
+      if (d2 < o.r * o.r) { const dd = Math.sqrt(d2) || 1; nx = o.x + dx / dd * o.r; ny = o.y + dy / dd * o.r; }
+    }
+    vx[i] = nvx; vy[i] = nvy; px[i] = nx; py[i] = ny;
+  }
+
+  // resolve damage after everyone has acted, so shots are simultaneous
+  for (let i = 0; i < n; i++) {
+    if (dmg[i] === 0) continue;
+    hp[i] -= dmg[i]; dmg[i] = 0;
+    if (alive[i] && hp[i] <= 0) {
+      alive[i] = 0; count[team[i]]--;
+      bx[bNext] = px[i]; by[bNext] = py[i]; bAge[bNext] = 0; bTeam[bNext] = team[i];
+      bNext = (bNext + 1) % BOOM_MAX;
+    }
+  }
+
+  simTime += DT; stepNo++;
+  if (stepNo % 8 === 0 && hist[0].length < 2000) { hist[0].push(count[0]); hist[1].push(count[1]); }
+  if (!over && (count[0] === 0 || count[1] === 0 || simTime > 240)) finish();
+}
+
+function finish() {
+  over = true;
+  const w = count[0] === count[1] ? -1 : (count[0] > count[1] ? 0 : 1);
+  const b = $("banner");
+  if (w < 0) b.innerHTML = "Draw";
+  else {
+    const dn = [$("da").value, $("db").value];
+    b.innerHTML = `<span style="color:${COLORS[w]}">${NAMES[w]} wins</span>` +
+      `<small>${dn[w]} beat ${dn[1 - w]} with ${count[w]} of ${perSide} left` +
+      `${simTime > 240 ? " (time limit)" : ""}, ${simTime.toFixed(0)} s</small>`;
+  }
+  const g = generation;
+  setTimeout(() => { if (g === generation) restart(); }, 6000);
+}
+
+// ---------- rendering ----------
+function render() {
+  ctx.fillStyle = "rgba(7,10,16,0.32)";     // fade instead of clear = motion trails
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.lineWidth = 1;
+  for (let t = 0; t < 2; t++) {
+    ctx.strokeStyle = TRACER[t]; ctx.beginPath();
+    for (let k = 0; k < trN; k++) if (trTeam[k] === t) {
+      const o = k * 4; ctx.moveTo(tr[o], tr[o + 1]); ctx.lineTo(tr[o + 2], tr[o + 3]);
+    }
+    ctx.stroke();
+  }
+  trN = 0;
+
+  ctx.fillStyle = "#161c28"; ctx.strokeStyle = "#3b4860"; ctx.lineWidth = 1.5;
+  for (const o of rocks) {
+    ctx.beginPath();
+    for (let k = 0; k < o.shape.length; k++) {
+      const a = o.rot + k / o.shape.length * 6.2832, rr = o.r * o.shape[k];
+      const X = o.x + Math.cos(a) * rr, Y = o.y + Math.sin(a) * rr;
+      k ? ctx.lineTo(X, Y) : ctx.moveTo(X, Y);
+    }
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+  }
+  ctx.lineWidth = 1;
+
+  for (let t = 0; t < 2; t++) {
+    ctx.fillStyle = COLORS[t]; ctx.beginPath();
+    for (let i = t; i < n; i += 2) {
+      if (!alive[i]) continue;
+      const s = Math.hypot(vx[i], vy[i]) || 1, hx = vx[i] / s, hy = vy[i] / s, x = px[i], y = py[i];
+      ctx.moveTo(x + hx * 5, y + hy * 5);
+      ctx.lineTo(x - hx * 3 - hy * 2.6, y - hy * 3 + hx * 2.6);
+      ctx.lineTo(x - hx * 3 + hy * 2.6, y - hy * 3 - hx * 2.6);
+    }
+    ctx.fill();
+  }
+
+  for (let k = 0; k < BOOM_MAX; k++) {
+    if (bAge[k] > 1) continue;
+    const a = bAge[k];
+    ctx.strokeStyle = `rgba(255,255,255,${(1 - a) * 0.9})`;
+    ctx.beginPath(); ctx.arc(bx[k], by[k], 2 + a * 14, 0, 6.283); ctx.stroke();
+    if (!paused) bAge[k] += 0.07;
+  }
+
+  // strength over time
+  const gw = 220, gh = 56, gx0 = 10, gy0 = H - gh - 14;
+  ctx.fillStyle = "rgba(7,10,16,.8)"; ctx.fillRect(gx0, gy0, gw, gh);
+  ctx.strokeStyle = "#1b2230"; ctx.strokeRect(gx0 + .5, gy0 + .5, gw, gh);
+  for (let t = 0; t < 2; t++) {
+    const h = hist[t]; if (h.length < 2) continue;
+    ctx.strokeStyle = COLORS[t]; ctx.beginPath();
+    const stepX = gw / Math.max(h.length - 1, 120);
+    for (let k = 0; k < h.length; k++) {
+      const yy = gy0 + gh - 2 - (h[k] / perSide) * (gh - 4);
+      k ? ctx.lineTo(gx0 + k * stepX, yy) : ctx.moveTo(gx0, yy);
+    }
+    ctx.stroke();
+  }
+
+  $("ca").textContent = count[0]; $("cb").textContent = count[1];
+  $("bal").style.width = (100 * count[0] / Math.max(1, count[0] + count[1])) + "%";
+}
+
+let last = performance.now(), fps = 60, simMs = 0;
+function frame(now) {
+  fps += (1000 / Math.max(1, now - last) - fps) * 0.05; last = now;
+  if (!paused && !over) {
+    const t0 = performance.now(), k = +$("speed").value;
+    for (let s = 0; s < k && !over; s++) step();
+    simMs += ((performance.now() - t0) / k - simMs) * 0.05;
+  } else if (!paused) step();               // keep survivors flying after the result
+  render();
+  $("stats").textContent = `${fps.toFixed(0)} fps · ${simMs.toFixed(2)} ms/step · ${count[0] + count[1]} drones`;
+  requestAnimationFrame(frame);
+}
+
+resize();
+{ const def = Math.max(300, Math.min(2500, Math.round(W * H / 1200 / 100) * 100));
+  $("n").value = def; $("nv").textContent = def; }
+setRocks(+$("rocks").value);
+restart();
+window.sim = { step, count, restart, hist, rocks };
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
