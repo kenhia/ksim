@@ -23,10 +23,12 @@
 // than zipping eight iterators together.
 #![allow(clippy::needless_range_loop)]
 
+mod barrier;
 mod formation;
 mod rng;
 mod score;
 
+pub use barrier::{Bar, Layout};
 pub use formation::Formation;
 pub use rng::hash01;
 use rng::Rng;
@@ -64,6 +66,8 @@ const WALL: f32 = 36.0;
 /// How far ahead, in seconds, a drone looks when steering around rocks.
 const ROCK_LOOKAHEAD: f32 = 0.3;
 const ROCK_MARGIN: f32 = 28.0;
+/// How close to a bar a drone starts steering away from it.
+const BAR_MARGIN: f32 = 28.0;
 /// The most rocks a field holds. A rock that would break past this only bounces.
 pub const MAX_ROCKS: usize = 40;
 /// A rock smaller than this never breaks.
@@ -157,6 +161,9 @@ pub struct Config {
     pub rocks: usize,
     /// An asteroid flow: a stream of rocks crossing the field along one lane.
     pub flow: bool,
+    /// Bars in a fixed layout. A field with barriers has no rocks and no
+    /// flow: `rocks` and `flow` are ignored.
+    pub barriers: Option<Layout>,
     pub seed: u64,
 }
 
@@ -170,6 +177,7 @@ impl Default for Config {
             formation: [Formation::Block, Formation::Block],
             rocks: 0,
             flow: false,
+            barriers: None,
             seed: 1,
         }
     }
@@ -344,6 +352,8 @@ pub struct Flock {
     /// May be changed between steps; takes effect on the next one.
     pub doctrine: [Doctrine; 2],
     pub rocks: Vec<Rock>,
+    /// Barriers. They never move.
+    pub bars: Vec<Bar>,
     /// Living drones on each team.
     pub count: [usize; 2],
     /// Simulated seconds elapsed.
@@ -401,7 +411,10 @@ fn unit(x: f32, y: f32) -> (f32, f32, f32) {
     }
 }
 
-fn shot_blocked(rocks: &[Rock], from: [f32; 2], to: [f32; 2]) -> bool {
+fn shot_blocked(rocks: &[Rock], bars: &[Bar], from: [f32; 2], to: [f32; 2]) -> bool {
+    if bars.iter().any(|b| b.crosses(from, to)) {
+        return true;
+    }
     let (sx, sy) = (to[0] - from[0], to[1] - from[1]);
     let len2 = sx * sx + sy * sy;
     rocks.iter().any(|o| {
@@ -429,6 +442,7 @@ impl Flock {
             start: cfg.size,
             doctrine: cfg.doctrine,
             rocks: Vec::with_capacity(cfg.rocks),
+            bars: cfg.barriers.map_or(Vec::new(), |layout| layout.bars(w, h)),
             count: cfg.size,
             time: 0.0,
             shots: Vec::new(),
@@ -479,10 +493,11 @@ impl Flock {
             flock.cooldown[i] = rng.f32() * COOLDOWN;
         }
 
-        if cfg.flow {
+        let barred = cfg.barriers.is_some();
+        if cfg.flow && !barred {
             flock.start_flow();
         }
-        for _ in 0..cfg.rocks {
+        for _ in 0..if barred { 0 } else { cfg.rocks } {
             let (sin, cos) = (rng.f32() * TAU).sin_cos();
             let speed = 8.0 + rng.f32() * 16.0;
             let mut outline = [0.0; 11];
@@ -1108,7 +1123,7 @@ impl Flock {
                     let to = [self.px[j], self.py[j]];
                     let dist = target_d2.sqrt().max(1e-6);
                     let on_nose = (hx * (to[0] - x) + hy * (to[1] - y)) / dist > ARC;
-                    if on_nose && !shot_blocked(&self.rocks, [x, y], to) {
+                    if on_nose && !shot_blocked(&self.rocks, &self.bars, [x, y], to) {
                         fired_at = j as u32;
                         let jitter = hash01(self.seed, i as u64, self.step_no);
                         cooldown = COOLDOWN * (0.8 + 0.4 * jitter);
@@ -1160,6 +1175,44 @@ impl Flock {
                     sy += uy * f;
                 }
             }
+            // Bars: keep off the wall, and a drone flying into one turns
+            // along it. It keeps the way it is already going if it has one;
+            // head-on, it makes for the nearer end. An end in a corner is no
+            // way round, so it takes the other.
+            for b in &self.bars {
+                let ahead = [x + vxi * ROCK_LOOKAHEAD, y + vyi * ROCK_LOOKAHEAD];
+                let near = b.nearest(ahead);
+                let (mut ux, mut uy, dist) = unit(ahead[0] - near[0], ahead[1] - near[1]);
+                if dist >= BAR_MARGIN {
+                    continue;
+                }
+                if dist == 0.0 {
+                    [ux, uy] = b.surface(ahead).1;
+                }
+                let f = (BAR_MARGIN - dist) / BAR_MARGIN * 2.5;
+                sx += ux * f;
+                sy += uy * f;
+                let into = -(hx * ux + hy * uy);
+                let a = b.long();
+                let along = ahead[a] - (b.min[a] + b.max[a]) / 2.0;
+                if into > 0.0 && along.abs() < (b.max[a] - b.min[a]) / 2.0 {
+                    let own = if a == 0 { hx } else { hy };
+                    let mut high = if own.abs() > 0.5 {
+                        own > 0.0
+                    } else {
+                        along >= 0.0
+                    };
+                    if !b.open[usize::from(high)] && b.open[usize::from(!high)] {
+                        high = !high;
+                    }
+                    let slide = if high { 1.0 } else { -1.0 } * f * into * 1.5;
+                    if a == 0 {
+                        sx += slide;
+                    } else {
+                        sy += slide;
+                    }
+                }
+            }
             let len = sx.hypot(sy);
             if len > 2.2 {
                 sx *= 2.2 / len;
@@ -1186,6 +1239,15 @@ impl Flock {
                     if dist < o.radius {
                         nx = o.x + ux * o.radius;
                         ny = o.y + uy * o.radius;
+                    }
+                }
+            }
+            // Bars are solid too. Where two meet in a corner, leaving one can
+            // mean entering the other, hence again two passes.
+            for _ in 0..2 {
+                for b in &self.bars {
+                    if b.holds([nx, ny], 0.0) {
+                        [nx, ny] = b.surface([nx, ny]).0;
                     }
                 }
             }
@@ -1408,10 +1470,10 @@ mod tests {
             stream: false,
         };
         let rocks = [rock];
-        assert!(shot_blocked(&rocks, [0.0, 0.0], [100.0, 0.0]));
-        assert!(!shot_blocked(&rocks, [0.0, 30.0], [100.0, 30.0]));
-        assert!(!shot_blocked(&rocks, [0.0, 0.0], [30.0, 0.0]));
-        assert!(!shot_blocked(&[], [0.0, 0.0], [100.0, 0.0]));
+        assert!(shot_blocked(&rocks, &[], [0.0, 0.0], [100.0, 0.0]));
+        assert!(!shot_blocked(&rocks, &[], [0.0, 30.0], [100.0, 30.0]));
+        assert!(!shot_blocked(&rocks, &[], [0.0, 0.0], [30.0, 0.0]));
+        assert!(!shot_blocked(&[], &[], [0.0, 0.0], [100.0, 0.0]));
     }
 
     fn rock(x: f32, vx: f32, radius: f32) -> Rock {
@@ -1767,6 +1829,156 @@ mod tests {
             wins[0],
             wins[1],
         );
+    }
+
+    fn barred(layout: Layout, seed: u64) -> Config {
+        Config {
+            barriers: Some(layout),
+            ..small(seed)
+        }
+    }
+
+    #[test]
+    fn a_field_with_barriers_has_no_rocks() {
+        let flock = Flock::new(&Config {
+            rocks: 6,
+            flow: true,
+            ..barred(Layout::Pinwheel, 1)
+        });
+        assert_eq!(flock.bars.len(), 4);
+        assert!(flock.rocks.is_empty() && flock.lane().is_none());
+        assert!(Flock::new(&small(1)).bars.is_empty());
+    }
+
+    #[test]
+    fn bars_block_line_of_fire() {
+        let bars = Layout::Bar.bars(640.0, 480.0);
+        assert!(shot_blocked(&[], &bars, [300.0, 240.0], [340.0, 240.0]));
+        assert!(!shot_blocked(&[], &bars, [300.0, 100.0], [340.0, 100.0]));
+        assert!(!shot_blocked(&[], &bars, [280.0, 200.0], [300.0, 280.0]));
+    }
+
+    /// Whatever the formation, and some start on top of a bar, no drone is
+    /// ever inside one once the battle is under way, and the two fleets still
+    /// find each other and fight it out.
+    #[test]
+    fn drones_stay_out_of_bars_and_still_fight_it_out() {
+        for layout in Layout::ALL {
+            for (seed, formation) in [
+                (1, [Formation::Block, Formation::Block]),
+                (2, [Formation::Core, Formation::Ring]),
+                (3, [Formation::Column, Formation::Scatter]),
+                (4, [Formation::Wedge, Formation::Wall]),
+            ] {
+                let mut flock = Flock::new(&Config {
+                    formation,
+                    ..barred(layout, seed)
+                });
+                while !flock.finished() {
+                    flock.step();
+                    for d in flock.drones() {
+                        assert!(d.x.is_finite() && d.y.is_finite());
+                        let inside = flock.bars.iter().any(|b| b.holds([d.x, d.y], -0.01));
+                        assert!(!inside, "{layout:?} seed {seed}: drone in a bar");
+                    }
+                }
+                println!(
+                    "{:<9} {:?}: {:?} left after {:.0} s",
+                    layout.name(),
+                    formation,
+                    flock.count,
+                    flock.time
+                );
+                assert!(
+                    flock.time < TIME_LIMIT,
+                    "{layout:?} seed {seed}: undecided, {:?} left",
+                    flock.count
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn barriers_never_make_the_result_depend_on_the_thread_count() {
+        let cfg = Config {
+            size: [900, 700],
+            formation: [Formation::Wedge, Formation::Core],
+            ..barred(Layout::Pinwheel, 5)
+        };
+        let run = |threads: usize| {
+            let mut flock = Flock::new(&cfg);
+            flock.threads = threads;
+            for _ in 0..500 {
+                flock.step();
+            }
+            (flock.checksum(), flock.count)
+        };
+        let single = run(1);
+        for threads in [2, 5, 16] {
+            assert_eq!(run(threads), single, "{threads} threads");
+        }
+    }
+
+    /// The fleets are mirror images and the layouts are half-turn images, so
+    /// one battle's ground may suit a side. Over many, neither comes out ahead.
+    #[test]
+    fn mirror_matches_among_barriers_favour_neither_side() {
+        for layout in Layout::ALL {
+            let battles = 24;
+            let mut wins = [0u32; 2];
+            for seed in 0..battles {
+                let cfg = Config {
+                    doctrine: [Doctrine::SWARM; 2],
+                    ..barred(layout, seed)
+                };
+                if let Outcome::Win(team) = Flock::new(&cfg).run() {
+                    wins[team as usize] += 1;
+                }
+            }
+            assert!(
+                (5..=19).contains(&wins[0]),
+                "{layout:?}: left won {} of {battles}, right {}",
+                wins[0],
+                wins[1],
+            );
+        }
+    }
+
+    /// Drones turn along a wall instead of piling up against it. Some are
+    /// always touching one as they slide past; it must stay a small share.
+    #[test]
+    fn drones_do_not_pile_up_against_bars() {
+        for layout in Layout::ALL {
+            let mut flock = Flock::new(&Config {
+                width: 1700.0,
+                height: 1000.0,
+                size: [1500; 2],
+                ..barred(layout, 7)
+            });
+            let (mut worst, mut total, mut steps) = (0.0f32, 0.0f32, 0);
+            while !flock.finished() && steps < 2400 {
+                flock.step();
+                steps += 1;
+                let living = (flock.count[0] + flock.count[1]) as f32;
+                let touching = flock
+                    .drones()
+                    .filter(|d| flock.bars.iter().any(|b| b.holds([d.x, d.y], 1.0)))
+                    .count() as f32;
+                worst = worst.max(touching / living);
+                total += touching / living;
+            }
+            let mean = total / steps as f32;
+            println!(
+                "{:<9} touching a bar: {:.1}% on average, {:.1}% at worst",
+                layout.name(),
+                mean * 100.0,
+                worst * 100.0
+            );
+            assert!(
+                mean < 0.05 && worst < 0.2,
+                "{layout:?}: {mean} mean, {worst} worst"
+            );
+        }
     }
 
     #[test]

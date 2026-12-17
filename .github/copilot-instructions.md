@@ -93,7 +93,7 @@ every core.
   and `--no-stats` and `--no-graph` stand in for the S and G keys.
 - `ksim --fleet N` plays one fixed battle at that size. Use it for timing, so
   figures stay comparable between sprints. `--flow` puts that battle in an
-  asteroid flow.
+  asteroid flow; `--barriers pinwheel` (or `bar`, `two-bars`) among barriers.
 - The dev profile is optimised (`opt-level = 2`) because an unoptimised
   simulation is unwatchable.
 
@@ -143,6 +143,11 @@ every core.
   loose ones so the pieces cannot crowd the stream out. `Lane::pick` turns
   the lane half way round half the time; that coin is what keeps a session
   fair to both sides, so do not drop it.
+- **Barriers are bars along the axes that never move** (`barrier.rs`). Every
+  layout is its own image under a half turn, which is what keeps it fair;
+  there is a test. A field with barriers has no rocks and no flow. Drones
+  have no pathfinding: they turn along a wall and go round its end, so a
+  layout with dead ends (a maze, a room) will trap them.
 - **Incremental builds are off** (`Cargo.toml`). On cleo the incremental
   cache was repeatedly left half-written and failed the link.
 - **Nothing in the window takes space from the field.** Settings, statistics

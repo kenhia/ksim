@@ -7,15 +7,15 @@
 
 - Nothing in flight. Sprints 001 (native port), 002 (varied battles, unequal
   fleets, session stats), 003 (multithreaded step), 004 (settings flyout, the
-  field fills the window), 005 (rocks bounce and break up) and 006 (asteroid
-  flow) are done; see `sprints/`.
+  field fills the window), 005 (rocks bounce and break up), 006 (asteroid
+  flow) and 007 (static barriers) are done; see `sprints/`.
 
 ## Next
 
 - Decide the project's single home machine and deploy with `knarr` (after
   Ken's Christmas 2026 trip; until then there are two working clones).
-- Rocks, one more sprint: static barriers including the pinwheel layout
-  (korg 5502). Mazes and rooms need pathfinding and are not planned yet.
+- Mazes and a room with doors: these need pathfinding, which the drones do
+  not have. Whether to build it is Ken's call after watching the pinwheel.
 - Drawing is now the limit at large fleets, not the step: tracers and
   explosions are drawn on the CPU (korg 5492). At 50,000 a side the step fits a
   60 fps frame only on a field big enough to spread the fleets out; packed
