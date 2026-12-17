@@ -91,8 +91,12 @@ pressing them.
 
 ## Repaired in passing
 
-- The build cache for the workspace's own crates on cleo was left unlinkable
-  after the previous ship's cache prune (`LNK2019` on a `ksim_flock` symbol).
+- The build cache for the workspace's own crates on cleo was unlinkable at the
+  start of the sprint (`LNK2019` on a `ksim_flock` symbol). The cause is not
+  known. An earlier version of this record blamed the previous ship's cache
+  prune; nothing showed that. Sprint 005 saw rustc report "Access is denied"
+  on its incremental directory on cleo, which points at something on the
+  machine holding files open rather than at the prune.
   Cleared with `cargo clean -p` for the three crates; the gate then passed.
 
 ## Follow-ups

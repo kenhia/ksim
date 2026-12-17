@@ -131,6 +131,10 @@ every core.
   thread; everything that writes happens afterwards in a serial pass in drone
   order. Keep new rules on the right side of that line, or results start to
   depend on the thread count (there is a test).
+- **Rocks move, bounce and break in one serial pass** (`Flock::move_rocks`),
+  before anyone decides, drawing from their own random source in rock order.
+  The number of rocks changes during a battle, up to `MAX_ROCKS`. Fragment
+  directions avoid `sin` and `cos` on purpose, so they match on any machine.
 - **Nothing in the window takes space from the field.** Settings, statistics
   and the graph are drawn over it. Settings changed in the flyout wait for the
   next battle; only doctrine can go into a running one ("apply now").

@@ -137,8 +137,12 @@ fn battle(options: &Options) -> Result<(), String> {
         cfg.size[1]
     );
     println!(
-        "field  {}x{}, {} rocks, seed {}",
-        cfg.width, cfg.height, cfg.rocks, cfg.seed
+        "field  {}x{}, {} rocks ({} at the end), seed {}",
+        cfg.width,
+        cfg.height,
+        cfg.rocks,
+        flock.rocks.len(),
+        cfg.seed
     );
     let timed_out = if flock.count[0] > 0 && flock.count[1] > 0 {
         " (time limit)"
