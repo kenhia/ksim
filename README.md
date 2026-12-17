@@ -20,7 +20,7 @@ a side on a desktop GPU.
 |---|---|
 | `ksim-flock` | The rules. No dependencies, no window, deterministic from a seed. |
 | `ksim-run` | Headless battles, a doctrine-versus-doctrine table, a benchmark. |
-| `ksim-shell` | The window (binary `ksim`): GPU drawing and controls. |
+| `ksim-shell` | The window (binary `ksim`): GPU drawing, settings and statistics. |
 
 ## Plan
 
@@ -38,13 +38,16 @@ This repo uses the [kprojects](https://github.com/kenhia/kprojects) harness.
 ```sh
 just          # list recipes
 just check    # format check, clippy, tests
-just run      # open the window (Space pauses, R restarts)
-just run --random   # ...with random doctrines, formations, sizes and rocks
+just run      # open the window: settings for ten seconds, then random battles
 just battle   # one battle, no window
 just matrix   # which doctrine beats which
 just underdog # how uneven battles score
 just bench    # step time at several fleet sizes
 ```
+
+In the window: Tab or Esc opens the settings (and pauses), Space pauses, R
+starts a new battle, S hides the statistics, G hides the graph, and 1 2 4 8
+set the speed.
 
 ## License
 

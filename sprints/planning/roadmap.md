@@ -6,7 +6,8 @@
 ## Now
 
 - Nothing in flight. Sprints 001 (native port), 002 (varied battles, unequal
-  fleets, session stats) and 003 (multithreaded step) are done; see
+  fleets, session stats), 003 (multithreaded step) and 004 (settings flyout,
+  the field fills the window) are done; see
   `sprints/`.
 
 ## Next
