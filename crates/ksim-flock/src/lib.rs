@@ -64,6 +64,21 @@ const WALL: f32 = 36.0;
 /// How far ahead, in seconds, a drone looks when steering around rocks.
 const ROCK_LOOKAHEAD: f32 = 0.3;
 const ROCK_MARGIN: f32 = 28.0;
+/// The most rocks a field holds. A rock that would break past this only bounces.
+pub const MAX_ROCKS: usize = 40;
+/// A rock smaller than this never breaks.
+const ROCK_BREAK_RADIUS: f32 = 26.0;
+/// A rock at least this big may break into three pieces rather than two.
+const ROCK_THREE_RADIUS: f32 = 40.0;
+/// Rocks closing slower than this, in units a second, only bounce.
+const ROCK_BREAK_SPEED: f32 = 5.0;
+/// How much of the closing speed a bounce gives back.
+const ROCK_BOUNCE: f32 = 0.9;
+/// No rock moves faster than this, however it has been knocked about. It is
+/// below [`MIN_SPEED`], so a drone can always outrun a rock.
+const ROCK_MAX_SPEED: f32 = 40.0;
+/// How far, in units a step, two overlapping rocks are eased apart.
+const ROCK_EASE: f32 = 0.6;
 /// A side below this fraction of its starting strength stops retreating.
 const LAST_STAND: f32 = 0.06;
 /// A battle still undecided after this many simulated seconds is called.
@@ -161,6 +176,13 @@ pub struct Rock {
     pub outline: [f32; 11],
 }
 
+/// A rock that broke during a step, as it was just before breaking.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Break {
+    pub at: [f32; 2],
+    pub radius: f32,
+}
+
 /// A living drone, as handed to a renderer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Drone {
@@ -238,8 +260,12 @@ pub struct Flock {
     pub shots: Vec<Shot>,
     /// Drones destroyed during the last step.
     pub deaths: Vec<Death>,
+    /// Rocks that broke during the last step.
+    pub breaks: Vec<Break>,
 
     seed: u64,
+    /// Drawn from in a fixed order, and only by the serial rock pass.
+    rock_rng: Rng,
     step_no: u64,
     px: Vec<f32>,
     py: Vec<f32>,
@@ -314,7 +340,9 @@ impl Flock {
             time: 0.0,
             shots: Vec::new(),
             deaths: Vec::new(),
+            breaks: Vec::new(),
             seed: cfg.seed,
+            rock_rng: Rng::new(cfg.seed ^ 0x524F_434B_5F52_4E47),
             step_no: 0,
             px: vec![0.0; n],
             py: vec![0.0; n],
@@ -364,12 +392,28 @@ impl Flock {
             for o in &mut outline {
                 *o = 0.78 + rng.f32() * 0.27;
             }
+            let radius = 22.0 + rng.f32() * 40.0;
+            // Rocks start clear of each other, or the battle would open with
+            // a round of collisions nobody saw coming. A crowded field gives
+            // up after a few tries and lets the first step ease them apart.
+            let (mut x, mut y) = (0.0, 0.0);
+            for _ in 0..16 {
+                x = w * (0.3 + 0.4 * rng.f32());
+                y = h * (0.15 + 0.7 * rng.f32());
+                let clear = flock
+                    .rocks
+                    .iter()
+                    .all(|o| (o.x - x).hypot(o.y - y) >= o.radius + radius);
+                if clear {
+                    break;
+                }
+            }
             flock.rocks.push(Rock {
-                x: w * (0.3 + 0.4 * rng.f32()),
-                y: h * (0.15 + 0.7 * rng.f32()),
+                x,
+                y,
                 vx: cos * speed,
                 vy: sin * speed,
-                radius: 22.0 + rng.f32() * 40.0,
+                radius,
                 rotation: rng.f32() * TAU,
                 spin: (rng.f32() - 0.5) * 0.4,
                 outline,
@@ -435,6 +479,13 @@ impl Flock {
             };
             h = (h ^ word).wrapping_mul(0x0000_0100_0000_01B3);
         }
+        // Rocks too, so a battle whose rocks went differently cannot pass for
+        // the same battle. A field without rocks hashes as it always did.
+        for o in &self.rocks {
+            let word = ((o.x.to_bits() as u64) << 32) | o.y.to_bits() as u64;
+            h = (h ^ word).wrapping_mul(0x0000_0100_0000_01B3);
+            h = (h ^ o.radius.to_bits() as u64).wrapping_mul(0x0000_0100_0000_01B3);
+        }
         h
     }
 
@@ -473,26 +524,10 @@ impl Flock {
     pub fn step(&mut self) {
         self.shots.clear();
         self.deaths.clear();
-        let (w, h) = (self.width, self.height);
+        self.breaks.clear();
         let n = self.px.len();
 
-        // Rocks drift and wrap around the field.
-        for o in &mut self.rocks {
-            let m = o.radius + 12.0;
-            o.x += o.vx * DT;
-            o.y += o.vy * DT;
-            o.rotation += o.spin * DT;
-            if o.x > w + m {
-                o.x = -m;
-            } else if o.x < -m {
-                o.x = w + m;
-            }
-            if o.y > h + m {
-                o.y = -m;
-            } else if o.y < -m {
-                o.y = h + m;
-            }
-        }
+        self.move_rocks();
 
         // Fleet centroids: the only global knowledge a drone has.
         let (mut cx, mut cy) = ([0.0f32; 2], [0.0f32; 2]);
@@ -562,6 +597,161 @@ impl Flock {
 
         self.time += DT;
         self.step_no += 1;
+    }
+
+    /// Rocks drift, wrap around the field, bounce off each other and break.
+    ///
+    /// Serial and in rock order, with its own random source, so what the
+    /// rocks do depends on the seed and nothing else.
+    fn move_rocks(&mut self) {
+        let (w, h) = (self.width, self.height);
+        for o in &mut self.rocks {
+            let m = o.radius + 12.0;
+            o.x += o.vx * DT;
+            o.y += o.vy * DT;
+            o.rotation += o.spin * DT;
+            if o.x > w + m {
+                o.x = -m;
+            } else if o.x < -m {
+                o.x = w + m;
+            }
+            if o.y > h + m {
+                o.y = -m;
+            } else if o.y < -m {
+                o.y = h + m;
+            }
+        }
+
+        // Every pair, lower index first. `breaking[i]` holds the direction
+        // rock `i` was hit from, for the rocks this step breaks.
+        let count = self.rocks.len();
+        let mut breaking: Vec<Option<[f32; 2]>> = vec![None; count];
+        for a in 0..count {
+            for b in a + 1..count {
+                let (ra, rb) = (self.rocks[a].radius, self.rocks[b].radius);
+                let (dx, dy) = (
+                    self.rocks[b].x - self.rocks[a].x,
+                    self.rocks[b].y - self.rocks[a].y,
+                );
+                let reach = ra + rb;
+                if dx * dx + dy * dy >= reach * reach {
+                    continue;
+                }
+                // Two rocks on the same spot part along a fixed axis.
+                let (mut nx, mut ny, dist) = unit(dx, dy);
+                if dist == 0.0 {
+                    (nx, ny) = (1.0, 0.0);
+                }
+                // A rock weighs as much as its area.
+                let (ia, ib) = (1.0 / (ra * ra), 1.0 / (rb * rb));
+                let ease = (reach - dist).min(ROCK_EASE) / (ia + ib);
+                self.rocks[a].x -= nx * ease * ia;
+                self.rocks[a].y -= ny * ease * ia;
+                self.rocks[b].x += nx * ease * ib;
+                self.rocks[b].y += ny * ease * ib;
+
+                let closing = (self.rocks[a].vx - self.rocks[b].vx) * nx
+                    + (self.rocks[a].vy - self.rocks[b].vy) * ny;
+                if closing <= 0.0 {
+                    continue;
+                }
+                let push = (1.0 + ROCK_BOUNCE) * closing / (ia + ib);
+                self.rocks[a].vx -= nx * push * ia;
+                self.rocks[a].vy -= ny * push * ia;
+                self.rocks[b].vx += nx * push * ib;
+                self.rocks[b].vy += ny * push * ib;
+
+                // Both rocks roll, hit or miss, so the rolls a battle makes
+                // never depend on which rocks were big enough to break.
+                let chance = (closing / 40.0).clamp(0.2, 0.75);
+                for (i, from) in [(a, [-nx, -ny]), (b, [nx, ny])] {
+                    let roll = self.rock_rng.f32();
+                    if closing > ROCK_BREAK_SPEED
+                        && roll < chance
+                        && self.rocks[i].radius >= ROCK_BREAK_RADIUS
+                    {
+                        breaking[i].get_or_insert(from);
+                    }
+                }
+            }
+        }
+
+        for i in 0..count {
+            if let Some(from) = breaking[i] {
+                self.break_rock(i, from);
+            }
+        }
+        for o in &mut self.rocks {
+            let speed = o.vx.hypot(o.vy);
+            if speed > ROCK_MAX_SPEED {
+                o.vx *= ROCK_MAX_SPEED / speed;
+                o.vy *= ROCK_MAX_SPEED / speed;
+            }
+        }
+    }
+
+    /// Replace rock `i` with two or three pieces that fly apart. `from` is
+    /// the unit direction the blow came from.
+    ///
+    /// The pieces together cover the area the rock did, and all start inside
+    /// its outline, so nothing nearby is suddenly inside a rock.
+    fn break_rock(&mut self, i: usize, from: [f32; 2]) {
+        let rng = &mut self.rock_rng;
+        let parent = self.rocks[i].clone();
+        let three = parent.radius >= ROCK_THREE_RADIUS && rng.f32() < 0.4;
+        let pieces = if three { 3 } else { 2 };
+        // The rolls are made either way; only the room is checked afterwards.
+        let mut share = [0.0f32; 3];
+        for s in share.iter_mut().take(pieces) {
+            *s = 0.7 + 0.6 * rng.f32();
+        }
+        let total: f32 = share.iter().sum();
+        let lean = (rng.f32() - 0.5) * 0.6;
+        if self.rocks.len() + pieces - 1 > MAX_ROCKS {
+            return;
+        }
+        self.breaks.push(Break {
+            at: [parent.x, parent.y],
+            radius: parent.radius,
+        });
+
+        // Two pieces part across the blow; three fan out away from it. The
+        // directions come from the blow by rotation with fixed constants and a
+        // square root, never from `sin` or `cos`, so they match on any machine.
+        let (ax, ay) = if three {
+            (-from[0], -from[1])
+        } else {
+            (-from[1], from[0])
+        };
+        let (ax, ay, _) = unit(ax - ay * lean, ay + ax * lean);
+        const TURN: [[f32; 2]; 3] = [[1.0, 0.0], [-0.5, 0.866_025_4], [-0.5, -0.866_025_4]];
+        const HALF: [[f32; 2]; 2] = [[1.0, 0.0], [-1.0, 0.0]];
+        for k in 0..pieces {
+            let [c, s] = if three { TURN[k] } else { HALF[k] };
+            let (ux, uy) = (ax * c - ay * s, ax * s + ay * c);
+            let radius = parent.radius * (share[k] / total).sqrt();
+            let off = parent.radius - radius;
+            let burst = 14.0 + 16.0 * rng.f32();
+            let mut outline = [0.0; 11];
+            for o in &mut outline {
+                *o = 0.78 + rng.f32() * 0.27;
+            }
+            let piece = Rock {
+                x: parent.x + ux * off,
+                y: parent.y + uy * off,
+                vx: parent.vx + ux * burst,
+                vy: parent.vy + uy * burst,
+                radius,
+                rotation: parent.rotation + k as f32 * 2.0,
+                spin: (rng.f32() - 0.5) * 1.2,
+                outline,
+            };
+            if k == 0 {
+                self.rocks[i] = piece;
+            } else {
+                self.rocks.push(piece);
+            }
+        }
     }
 
     /// Fill `acts` for every living drone, on up to `self.threads` threads.
@@ -976,8 +1166,6 @@ mod tests {
             flock.step();
             for d in flock.drones() {
                 assert!(d.x.is_finite() && d.y.is_finite());
-                assert!((-50.0..=cfg.width + 50.0).contains(&d.x), "x = {}", d.x);
-                assert!((-50.0..=cfg.height + 50.0).contains(&d.y), "y = {}", d.y);
                 // Rocks drift up to 0.4 a step after drones are placed, so the
                 // edge is soft by that much. Where two rocks overlap, a drone
                 // pushed out of one ends on the surface of the other, which can
@@ -988,6 +1176,14 @@ mod tests {
                     .map(|o| (d.x - o.x).hypot(d.y - o.y) - o.radius);
                 let deepest = gaps.clone().fold(f32::INFINITY, f32::min);
                 let on_a_surface = gaps.clone().any(|gap| gap.abs() <= 1.5);
+                // A rock keeps going until it is wholly off the field, and it
+                // carries or steers drones out with it. The biggest rock has a
+                // radius of 62 and wraps 12 beyond its own edge, so that
+                // is how far a drone can be taken; nothing else takes one out.
+                let stray = 2.0 * 62.0 + 12.0 + ROCK_MARGIN;
+                let on_the_field = (-stray..=cfg.width + stray).contains(&d.x)
+                    && (-stray..=cfg.height + stray).contains(&d.y);
+                assert!(on_the_field, "drone at {}, {}", d.x, d.y);
                 assert!(
                     deepest > -1.5 || on_a_surface,
                     "drone {deepest} inside a rock"
@@ -1013,6 +1209,167 @@ mod tests {
         assert!(!shot_blocked(&rocks, [0.0, 30.0], [100.0, 30.0]));
         assert!(!shot_blocked(&rocks, [0.0, 0.0], [30.0, 0.0]));
         assert!(!shot_blocked(&[], [0.0, 0.0], [100.0, 0.0]));
+    }
+
+    fn rock(x: f32, vx: f32, radius: f32) -> Rock {
+        Rock {
+            x,
+            y: 100.0,
+            vx,
+            vy: 0.0,
+            radius,
+            rotation: 0.0,
+            spin: 0.0,
+            outline: [1.0; 11],
+        }
+    }
+
+    /// A field of rocks and no drones, to watch the rocks alone.
+    fn rock_field(rocks: usize, seed: u64) -> Flock {
+        Flock::new(&Config {
+            size: [0; 2],
+            rocks,
+            ..small(seed)
+        })
+    }
+
+    fn rock_area(flock: &Flock) -> f32 {
+        flock.rocks.iter().map(|o| o.radius * o.radius).sum()
+    }
+
+    #[test]
+    fn rocks_start_clear_of_each_other() {
+        for seed in 0..20 {
+            let flock = rock_field(6, seed);
+            for (a, p) in flock.rocks.iter().enumerate() {
+                for q in &flock.rocks[a + 1..] {
+                    let gap = (p.x - q.x).hypot(p.y - q.y) - p.radius - q.radius;
+                    assert!(gap >= 0.0, "seed {seed}: rocks overlap by {}", -gap);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rocks_bounce_off_each_other() {
+        // Too small to break, so this is the bounce alone. The big rock is
+        // four times the weight of the small one.
+        let mut flock = rock_field(0, 1);
+        flock.rocks = vec![rock(100.0, 20.0, 20.0), rock(160.0, -20.0, 10.0)];
+        for _ in 0..240 {
+            flock.step();
+            let gap = flock.rocks[1].x - flock.rocks[0].x - 30.0;
+            assert!(gap > -1.0, "rocks passed through each other: {gap}");
+        }
+        let (big, small) = (&flock.rocks[0], &flock.rocks[1]);
+        assert!(small.vx > 0.0, "the small rock was not turned back");
+        assert!(small.vx.abs() > big.vx.abs(), "the heavier rock moved more");
+        assert!(small.x - big.x > 30.0, "they never came apart");
+        assert_eq!(flock.rocks.len(), 2);
+        assert!(flock.breaks.is_empty());
+    }
+
+    #[test]
+    fn a_hard_hit_breaks_a_rock_into_pieces_of_the_same_area() {
+        let mut broke = 0;
+        for seed in 0..40 {
+            let mut flock = rock_field(0, seed);
+            flock.rocks = vec![rock(100.0, 30.0, 45.0), rock(200.0, -30.0, 45.0)];
+            let before = rock_area(&flock);
+            let mut breaks = 0;
+            for _ in 0..60 {
+                flock.step();
+                breaks += flock.breaks.len();
+            }
+            assert_eq!(flock.rocks.len() > 2, breaks > 0, "seed {seed}");
+            assert!(flock.rocks.len() <= 2 + 2 * breaks, "seed {seed}");
+            let after = rock_area(&flock);
+            assert!(
+                (after - before).abs() < before * 1e-4,
+                "seed {seed}: area {before} became {after}"
+            );
+            broke += breaks.min(1);
+        }
+        assert!((8..40).contains(&broke), "{broke} of 40 hits broke a rock");
+    }
+
+    #[test]
+    fn small_rocks_only_bounce() {
+        for seed in 0..40 {
+            let mut flock = rock_field(0, seed);
+            flock.rocks = vec![rock(100.0, 30.0, 25.0), rock(200.0, -30.0, 25.0)];
+            for _ in 0..120 {
+                flock.step();
+            }
+            assert_eq!(flock.rocks.len(), 2, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn a_field_of_rocks_breaks_down_within_its_limits() {
+        let mut grew = 0;
+        for seed in 0..6 {
+            let mut flock = rock_field(12, seed);
+            let before = rock_area(&flock);
+            for _ in 0..7200 {
+                flock.step();
+                assert!(flock.rocks.len() <= MAX_ROCKS);
+            }
+            for o in &flock.rocks {
+                assert!(o.x.is_finite() && o.y.is_finite() && o.radius > 0.0);
+                assert!(o.vx.hypot(o.vy) <= ROCK_MAX_SPEED * 1.001);
+            }
+            let after = rock_area(&flock);
+            assert!(
+                (after - before).abs() < before * 1e-3,
+                "seed {seed}: area {before} became {after}"
+            );
+            grew += usize::from(flock.rocks.len() > 12);
+            println!("seed {seed}: 12 rocks became {}", flock.rocks.len());
+        }
+        assert!(grew >= 4, "rocks broke in only {grew} of 6 fields");
+    }
+
+    #[test]
+    fn the_rock_limit_holds() {
+        let mut flock = rock_field(0, 3);
+        flock.rocks = (0..MAX_ROCKS)
+            .map(|k| {
+                let mut o = rock(60.0 + 90.0 * (k % 7) as f32, 0.0, 44.0);
+                o.y = 60.0 + 90.0 * (k / 7) as f32;
+                o.vx = if k % 2 == 0 { 40.0 } else { -40.0 };
+                o
+            })
+            .collect();
+        for _ in 0..600 {
+            flock.step();
+            assert_eq!(flock.rocks.len(), MAX_ROCKS);
+            assert!(flock.breaks.is_empty());
+        }
+    }
+
+    /// Rocks land where the seed puts them, not evenly, so one battle may
+    /// suit a side. Over many battles neither side may come out ahead.
+    #[test]
+    fn mirror_matches_among_rocks_favour_neither_side() {
+        let battles = 24;
+        let mut wins = [0u32; 2];
+        for seed in 0..battles {
+            let cfg = Config {
+                doctrine: [Doctrine::SWARM; 2],
+                rocks: 8,
+                ..small(seed)
+            };
+            if let Outcome::Win(team) = Flock::new(&cfg).run() {
+                wins[team as usize] += 1;
+            }
+        }
+        assert!(
+            (5..=19).contains(&wins[0]),
+            "left won {} of {battles}, right {}",
+            wins[0],
+            wins[1],
+        );
     }
 
     #[test]

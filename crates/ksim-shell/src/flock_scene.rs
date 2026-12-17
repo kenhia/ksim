@@ -4,7 +4,8 @@ use crate::darts::Dart;
 use crate::scene::{Hud, Scene, View};
 use eframe::egui::{self, Color32};
 use ksim_flock::{
-    hash01, Config, Death, Doctrine, Flock, Formation, Outcome, Shot, Tally, DT, TIME_LIMIT,
+    hash01, Break, Config, Death, Doctrine, Flock, Formation, Outcome, Shot, Tally, DT, MAX_ROCKS,
+    TIME_LIMIT,
 };
 use std::f32::consts::TAU;
 
@@ -25,6 +26,8 @@ const GREY: Color32 = Color32::from_rgb(154, 166, 184);
 /// Seconds a tracer and an explosion stay on screen.
 const TRACER_LIFE: f32 = 0.08;
 const BOOM_LIFE: f32 = 0.35;
+/// How long the dust from a breaking rock shows, in seconds.
+const DUST_LIFE: f32 = 0.6;
 /// Seconds the result is shown before the next battle starts.
 const RESTART_DELAY: f32 = 6.0;
 /// Steps between samples of the strength graph.
@@ -170,6 +173,7 @@ pub struct FlockScene {
     sized: bool,
     tracers: Vec<(Shot, f32)>,
     booms: Vec<(Death, f32)>,
+    dust: Vec<(Break, f32)>,
     history: Vec<[usize; 2]>,
     steps: u64,
     /// How the battle ended, fixed at the moment it was decided. The sim
@@ -203,6 +207,7 @@ impl FlockScene {
             sized: false,
             tracers: Vec::new(),
             booms: Vec::new(),
+            dust: Vec::new(),
             history: Vec::new(),
             steps: 0,
             decided: None,
@@ -221,6 +226,7 @@ impl FlockScene {
         self.flock = Flock::new(&self.cfg);
         self.tracers.clear();
         self.booms.clear();
+        self.dust.clear();
         self.history.clear();
         self.steps = 0;
         self.decided = None;
@@ -411,7 +417,7 @@ impl Scene for FlockScene {
             "random sizes: each battle, 20% to 100% of the size above",
         );
         ui.horizontal(|ui| {
-            ui.label("rocks");
+            ui.label("rocks at the start");
             ui.add(egui::Slider::new(&mut self.setup.rocks, 0..=12));
             ui.checkbox(&mut self.setup.random_rocks, "random, up to this many");
         });
@@ -422,6 +428,10 @@ impl Scene for FlockScene {
              doctrine also goes into the battle in progress when this panel closes. \
              Formation, fleet size and rocks always wait for the next battle.",
         ));
+        ui.label(weak(&format!(
+            "Rocks bounce off each other, and a hard hit breaks a big one into \
+             two or three pieces, up to {MAX_ROCKS} rocks on the field."
+        )));
         ui.separator();
         if ui.button("Reset stats").clicked() {
             self.session = Session::default();
@@ -467,6 +477,8 @@ impl Scene for FlockScene {
             .extend(self.flock.shots.iter().take(room).map(|&shot| (shot, 0.0)));
         self.booms
             .extend(self.flock.deaths.iter().map(|&death| (death, 0.0)));
+        self.dust
+            .extend(self.flock.breaks.iter().map(|&broke| (broke, 0.0)));
         if self.decided.is_none() {
             if self.steps.is_multiple_of(HISTORY_EVERY) {
                 self.history.push(self.flock.count);
@@ -491,8 +503,12 @@ impl Scene for FlockScene {
         for (_, age) in &mut self.booms {
             *age += seconds;
         }
+        for (_, age) in &mut self.dust {
+            *age += seconds;
+        }
         self.tracers.retain(|(_, age)| *age < TRACER_LIFE);
         self.booms.retain(|(_, age)| *age < BOOM_LIFE);
+        self.dust.retain(|(_, age)| *age < DUST_LIFE);
         if self.decided.is_some() {
             self.shown += seconds;
             if self.shown > RESTART_DELAY {
@@ -559,6 +575,17 @@ impl Scene for FlockScene {
             painter.circle_stroke(
                 view.to_screen(death.at),
                 (2.0 + t * 14.0) * view.scale,
+                stroke,
+            );
+        }
+
+        // A ring of dust spreading from where a rock broke.
+        for (broke, age) in &self.dust {
+            let t = age / DUST_LIFE;
+            let stroke = (2.0, rgba(ROCK_EDGE, 0.8 * (1.0 - t)));
+            painter.circle_stroke(
+                view.to_screen(broke.at),
+                broke.radius * (0.9 + 0.7 * t) * view.scale,
                 stroke,
             );
         }
