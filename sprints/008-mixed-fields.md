@@ -73,5 +73,11 @@ walls and drones flowing round both.
 
 ## Follow-ups
 
-None filed. Still open from before: pathfinding and mazes (korg 5507),
-moving barriers (korg 5508), drawing performance (korg 5492).
+Ken, watching this build: drones can line up against a wall facing an enemy
+across it and stay there, and with few survivors that stalls the battle until
+the time limit (korg 5510). The steering dates from sprint 007. The likely
+cure is a small pathfinder that a drone consults only when a bar lies between
+it and what it is chasing (noted on korg 5507).
+
+Still open from before: moving barriers (korg 5508), drawing performance
+(korg 5492).

@@ -14,7 +14,9 @@
 
 - Decide the project's single home machine and deploy with `knarr` (after
   Ken's Christmas 2026 trip; until then there are two working clones).
-- Pathfinding, then mazes and a room with doors (korg 5507).
+- Drones pin against walls and can stall a battle (korg 5510). Likely cure:
+  pathfinding that runs only when a bar is in the way, for the three
+  layouts first; then mazes and a room with doors (korg 5507).
 - Moving barriers: doors that open and close (korg 5508).
 - Drawing is now the limit at large fleets, not the step: tracers and
   explosions are drawn on the CPU (korg 5492). At 50,000 a side the step fits a
