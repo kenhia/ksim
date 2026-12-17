@@ -78,7 +78,12 @@ ends; a layout that has them will trap drones, and that needs pathfinding.
   `--seed 7 --barriers pinwheel --size 1700x1000 --per-side 1500` is
   `fe560847560f438c`; `--seed 5 --barriers two-bars --size 2998x2248
   --per-side 6000` is `c85b3b5e0862531b`.
-KOMARCHY
+- Both checksums are the same on komarchy.
+- Time per step among barriers: cleo 0.70 ms at 1,500 a side and 2.58 ms at
+  6,000 a side; komarchy 0.70 ms and 2.73 ms.
+- In the window, `ksim --fleet 1500 --barriers pinwheel` for 12 seconds: cleo
+  100 fps, komarchy 60 fps, the displays' own limits.
+
 
 ## Follow-ups
 
