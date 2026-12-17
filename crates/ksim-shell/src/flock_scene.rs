@@ -85,6 +85,15 @@ impl Setup {
     }
 }
 
+/// How a battle ended.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Decided {
+    outcome: Outcome,
+    tally: Tally,
+    /// Simulated seconds from the start to the decision.
+    time: f32,
+}
+
 /// Totals across the battles watched since the window opened or the last reset.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Session {
@@ -126,18 +135,24 @@ pub struct FlockScene {
     canvas: [f32; 2],
     /// False until the first battle has been sized to the real canvas.
     sized: bool,
+    /// Whether that first battle also picks a fleet to suit the canvas.
+    auto_size: bool,
     tracers: Vec<(Shot, f32)>,
     booms: Vec<(Death, f32)>,
     history: Vec<[usize; 2]>,
     steps: u64,
-    /// Seconds since the battle was decided.
-    decided_for: Option<f32>,
+    /// How the battle ended, fixed at the moment it was decided. The sim
+    /// keeps running behind the result so the survivors keep flying.
+    decided: Option<Decided>,
+    /// Seconds the result has been on screen.
+    shown: f32,
     session: Session,
 }
 
 impl FlockScene {
-    /// `random` starts with every random option switched on.
-    pub fn new(random: bool) -> Self {
+    /// `random` starts with every random option switched on. `fleet` sets both
+    /// sides' size; without it the first battle is sized to suit the window.
+    pub fn new(random: bool, fleet: Option<usize>) -> Self {
         let setup = Setup {
             doctrine: if random {
                 [None; 2]
@@ -149,7 +164,7 @@ impl FlockScene {
             } else {
                 [Some(Formation::Wedge), Some(Formation::Squadrons)]
             },
-            size: [700; 2],
+            size: [fleet.unwrap_or(700); 2],
             random_sizes: random,
             rocks: if random { 8 } else { 5 },
             random_rocks: random,
@@ -162,11 +177,13 @@ impl FlockScene {
             seed: 1,
             canvas: [0.0; 2],
             sized: false,
+            auto_size: fleet.is_none(),
             tracers: Vec::new(),
             booms: Vec::new(),
             history: Vec::new(),
             steps: 0,
-            decided_for: None,
+            decided: None,
+            shown: 0.0,
             session: Session::default(),
         }
     }
@@ -183,7 +200,8 @@ impl FlockScene {
         self.booms.clear();
         self.history.clear();
         self.steps = 0;
-        self.decided_for = None;
+        self.decided = None;
+        self.shown = 0.0;
     }
 
     fn stats_panel(&self, painter: &egui::Painter, rect: egui::Rect) {
@@ -352,9 +370,11 @@ impl Scene for FlockScene {
     fn set_canvas(&mut self, size: [f32; 2]) {
         self.canvas = size;
         if !self.sized && size[0] > 1.0 && size[1] > 1.0 {
-            // First battle: pick a fleet that suits the window.
-            let by_area = (size[0] * size[1] / 1200.0 / 100.0).round() as usize * 100;
-            self.setup.size = [by_area.clamp(300, 2500); 2];
+            if self.auto_size {
+                // First battle: pick a fleet that suits the window.
+                let by_area = (size[0] * size[1] / 1200.0 / 100.0).round() as usize * 100;
+                self.setup.size = [by_area.clamp(300, 2500); 2];
+            }
             self.sized = true;
             self.begin();
         }
@@ -372,14 +392,19 @@ impl Scene for FlockScene {
             .extend(self.flock.shots.iter().take(room).map(|&shot| (shot, 0.0)));
         self.booms
             .extend(self.flock.deaths.iter().map(|&death| (death, 0.0)));
-        if self.decided_for.is_none() {
+        if self.decided.is_none() {
             if self.steps.is_multiple_of(HISTORY_EVERY) {
                 self.history.push(self.flock.count);
             }
             if let Some(outcome) = self.flock.outcome() {
                 self.history.push(self.flock.count);
-                self.decided_for = Some(0.0);
-                self.session.record(outcome, self.flock.tally());
+                let tally = self.flock.tally();
+                self.decided = Some(Decided {
+                    outcome,
+                    tally,
+                    time: self.flock.time,
+                });
+                self.session.record(outcome, tally);
             }
         }
     }
@@ -393,9 +418,9 @@ impl Scene for FlockScene {
         }
         self.tracers.retain(|(_, age)| *age < TRACER_LIFE);
         self.booms.retain(|(_, age)| *age < BOOM_LIFE);
-        if let Some(shown) = &mut self.decided_for {
-            *shown += seconds;
-            if *shown > RESTART_DELAY {
+        if self.decided.is_some() {
+            self.shown += seconds;
+            if self.shown > RESTART_DELAY {
                 self.restart();
             }
         }
@@ -505,37 +530,37 @@ impl Scene for FlockScene {
         );
         painter.rect_filled(amber, 0.0, TEAM[0]);
 
-        if self.decided_for.is_some() {
+        if let Some(decided) = self.decided {
             let centre = rect.center();
-            let start = self.flock.start;
-            let (headline, color) = match self.flock.outcome() {
-                Some(Outcome::Win(team)) => (
+            let Tally { start, left } = decided.tally;
+            let (headline, color) = match decided.outcome {
+                Outcome::Win(team) => (
                     format!("{} wins", TEAM_NAME[team as usize]),
                     TEAM[team as usize],
                 ),
                 _ => ("Draw".to_string(), Color32::WHITE),
             };
-            let detail = match self.flock.outcome() {
-                Some(Outcome::Win(team)) => {
+            let detail = match decided.outcome {
+                Outcome::Win(team) => {
                     let (w, l) = (team as usize, 1 - team as usize);
-                    let limit = if self.flock.time > TIME_LIMIT {
+                    let limit = if decided.time > TIME_LIMIT {
                         " at the time limit"
                     } else {
                         ""
                     };
                     format!(
-                        "{} ({}) beat {} ({}) with {} left{limit}, {:.0} s",
+                        "{} ({}) beat {} ({}) with {} left{limit}, {:.1} s",
                         self.cfg.doctrine[w].name,
                         start[w],
                         self.cfg.doctrine[l].name,
                         start[l],
-                        self.flock.count[w],
-                        self.flock.time,
+                        left[w],
+                        decided.time,
                     )
                 }
-                _ => format!("{a} and {b} left after {:.0} s", self.flock.time),
+                Outcome::Draw => format!("{} each left after {:.1} s", left[0], decided.time),
             };
-            let tally = self.flock.tally();
+            let tally = decided.tally;
             let score = format!(
                 "score for the numbers: {} {:.0}%, {} {:.0}%",
                 TEAM_NAME[0],
@@ -563,11 +588,11 @@ impl Scene for FlockScene {
     fn status(&self) -> String {
         let [a, b] = self.flock.count;
         format!(
-            "{} drones · {} rocks · seed {} · {:.0} s · {} battles",
+            "{} drones · {} rocks · seed {} · {:.1} s · {} battles",
             a + b,
             self.flock.rocks.len(),
             self.seed,
-            self.flock.time,
+            self.decided.map_or(self.flock.time, |d| d.time),
             self.session.battles,
         )
     }
@@ -644,6 +669,29 @@ mod tests {
         // The two sides draw separately: they must not always match.
         assert!(battles.iter().any(|c| c.doctrine[0] != c.doctrine[1]));
         assert!(battles.iter().any(|c| c.formation[0] != c.formation[1]));
+    }
+
+    #[test]
+    fn the_result_is_fixed_once_the_battle_is_decided() {
+        let mut scene = FlockScene::new(false, None);
+        scene.setup.size = [40, 60];
+        scene.setup.rocks = 0;
+        scene.begin();
+        assert!(scene.decided.is_none());
+        while scene.decided.is_none() {
+            scene.step();
+        }
+        let (decided, status) = (scene.decided, scene.status());
+        let time = decided.unwrap().time;
+        assert!(status.contains(&format!("{time:.1} s")), "{status}");
+        // The sim keeps running behind the result; the result must not move.
+        for _ in 0..300 {
+            scene.step();
+        }
+        assert!(scene.flock.time > time + 4.0);
+        assert_eq!(scene.decided, decided);
+        assert_eq!(scene.status(), status);
+        assert_eq!(scene.session.battles, 1);
     }
 
     #[test]

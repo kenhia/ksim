@@ -4,7 +4,7 @@
 //! [`scene::Scene`] supplies everything specific to one simulation.
 //!
 //! ```text
-//! ksim [--random] [--speed 1|2|4|8]
+//! ksim [--random] [--fleet N] [--speed 1|2|4|8]|2|4|8]
 //!      [--exit-after SECONDS] [--screenshot FILE.png [--at SECONDS]]
 //! ```
 //!
@@ -33,6 +33,8 @@ const MAX_CATCH_UP: usize = 4;
 
 #[derive(Default)]
 struct Options {
+    /// Starting fleet size for both sides, in place of one chosen to suit the window.
+    fleet: Option<usize>,
     /// Start with every random option on.
     random: bool,
     /// Starting speed multiplier.
@@ -60,6 +62,13 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--screenshot" => options.screenshot = Some(PathBuf::from(value()?)),
             "--at" => options.screenshot_at = seconds(value()?)?,
             "--random" => options.random = true,
+            "--fleet" => {
+                let v = value()?;
+                let size = v
+                    .parse()
+                    .map_err(|_| format!("`--fleet {v}` is not a number"))?;
+                options.fleet = Some(size);
+            }
             "--speed" => {
                 let v = value()?;
                 options.speed = match v.parse() {
@@ -264,7 +273,7 @@ fn main() -> ExitCode {
     let options = match parse_options(&args) {
         Ok(options) => options,
         Err(message) => {
-            eprintln!("error: {message}\nusage: ksim [--random] [--speed N] [--exit-after SECONDS] [--screenshot FILE.png [--at SECONDS]]");
+            eprintln!("error: {message}\nusage: ksim [--random] [--fleet N] [--speed N] [--exit-after SECONDS] [--screenshot FILE.png [--at SECONDS]]");
             return ExitCode::FAILURE;
         }
     };
@@ -274,7 +283,7 @@ fn main() -> ExitCode {
             .with_inner_size([1280.0, 800.0]),
         ..Default::default()
     };
-    let random = options.random;
+    let (random, fleet) = (options.random, options.fleet);
     let result = eframe::run_native(
         "ksim",
         native,
@@ -291,7 +300,7 @@ fn main() -> ExitCode {
             darts::install(render_state);
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
             Ok(Box::new(Shell::new(
-                Box::new(flock_scene::FlockScene::new(random)),
+                Box::new(flock_scene::FlockScene::new(random, fleet)),
                 options,
             )))
         }),

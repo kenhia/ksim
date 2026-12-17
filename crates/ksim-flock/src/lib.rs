@@ -195,6 +195,32 @@ pub enum Outcome {
 }
 
 /// One battle in progress.
+/// `Act::fired_at` when the drone did not fire.
+const NO_TARGET: u32 = u32::MAX;
+/// Below this many drones per thread, starting a thread costs more than it saves.
+const MIN_DRONES_PER_THREAD: usize = 300;
+
+/// One drone's decision for a step: where it will be, and whom it shot.
+#[derive(Clone, Copy, Debug, Default)]
+struct Act {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    cooldown: f32,
+    fired_at: u32,
+}
+
+/// What every drone knows about the battle as a whole during one step.
+#[derive(Clone, Copy)]
+struct Frame {
+    /// Each fleet's centre.
+    cx: [f32; 2],
+    cy: [f32; 2],
+    /// True for a fleet reduced so far that it no longer retreats.
+    last_stand: [bool; 2],
+}
+
 #[derive(Clone, Debug)]
 pub struct Flock {
     pub width: f32,
@@ -220,10 +246,10 @@ pub struct Flock {
     vx: Vec<f32>,
     vy: Vec<f32>,
     // Next-step state, written during a step and swapped in at its end.
-    nx: Vec<f32>,
-    ny: Vec<f32>,
-    nvx: Vec<f32>,
-    nvy: Vec<f32>,
+    /// What each drone decided this step; applied once all have decided.
+    acts: Vec<Act>,
+    /// Threads the step may use. Results never depend on it.
+    pub threads: usize,
     hp: Vec<f32>,
     cooldown: Vec<f32>,
     damage: Vec<f32>,
@@ -294,10 +320,8 @@ impl Flock {
             py: vec![0.0; n],
             vx: vec![0.0; n],
             vy: vec![0.0; n],
-            nx: vec![0.0; n],
-            ny: vec![0.0; n],
-            nvx: vec![0.0; n],
-            nvy: vec![0.0; n],
+            acts: vec![Act::default(); n],
+            threads: std::thread::available_parallelism().map_or(1, |t| t.get()),
             hp: vec![HIT_POINTS; n],
             cooldown: vec![0.0; n],
             damage: vec![0.0; n],
@@ -488,10 +512,97 @@ impl Flock {
 
         self.build_grid();
 
+        // Every drone decides from the same picture of the world. Deciding
+        // only reads, so it can be shared out across threads.
+        let frame = Frame { cx, cy, last_stand };
+        let mut acts = std::mem::take(&mut self.acts);
+        self.decide(&mut acts, &frame);
+
+        // Shots first, while positions are still the ones everyone aimed at.
+        // This pass is serial and in drone order, so the list of shots and
+        // the damage never depend on how the deciding was shared out.
+        for i in 0..n {
+            if !self.alive[i] || acts[i].fired_at == NO_TARGET {
+                continue;
+            }
+            let j = acts[i].fired_at as usize;
+            self.damage[j] += 1.0;
+            self.shots.push(Shot {
+                from: [self.px[i], self.py[i]],
+                to: [self.px[j], self.py[j]],
+                team: self.team[i],
+            });
+        }
+
+        // Then move everyone and apply the damage, so shots are simultaneous.
         for i in 0..n {
             if !self.alive[i] {
                 continue;
             }
+            let act = acts[i];
+            self.px[i] = act.x;
+            self.py[i] = act.y;
+            self.vx[i] = act.vx;
+            self.vy[i] = act.vy;
+            self.cooldown[i] = act.cooldown;
+            if self.damage[i] > 0.0 {
+                self.hp[i] -= self.damage[i];
+                self.damage[i] = 0.0;
+                if self.hp[i] <= 0.0 {
+                    self.alive[i] = false;
+                    self.count[self.team[i] as usize] -= 1;
+                    self.deaths.push(Death {
+                        at: [self.px[i], self.py[i]],
+                        team: self.team[i],
+                    });
+                }
+            }
+        }
+        self.acts = acts;
+
+        self.time += DT;
+        self.step_no += 1;
+    }
+
+    /// Fill `acts` for every living drone, on up to `self.threads` threads.
+    fn decide(&self, acts: &mut [Act], frame: &Frame) {
+        let n = acts.len();
+        let living = self.count[0] + self.count[1];
+        let threads = self
+            .threads
+            .clamp(1, (living / MIN_DRONES_PER_THREAD).max(1));
+        let chunk = n.div_ceil(threads).max(1);
+        let work = |first: usize, part: &mut [Act]| {
+            for (k, act) in part.iter_mut().enumerate() {
+                if self.alive[first + k] {
+                    *act = self.act(first + k, frame);
+                }
+            }
+        };
+        if threads == 1 {
+            return work(0, acts);
+        }
+        std::thread::scope(|scope| {
+            let mut parts = acts.chunks_mut(chunk).enumerate();
+            // This thread takes the first share itself.
+            let mine = parts.next();
+            for (c, part) in parts {
+                let work = &work;
+                scope.spawn(move || work(c * chunk, part));
+            }
+            if let Some((_, part)) = mine {
+                work(0, part);
+            }
+        });
+    }
+
+    /// What drone `i` does this step. Reads the world, changes nothing.
+    fn act(&self, i: usize, frame: &Frame) -> Act {
+        let (w, h) = (self.width, self.height);
+        let Frame { cx, cy, last_stand } = *frame;
+        let mut cooldown = self.cooldown[i];
+        let mut fired_at = NO_TARGET;
+        {
             let t = self.team[i] as usize;
             let d = self.doctrine[t];
             let (x, y, vxi, vyi) = (self.px[i], self.py[i], self.vx[i], self.vy[i]);
@@ -601,19 +712,14 @@ impl Flock {
                 }
                 // Firing needs the cooldown, the range, the target inside the
                 // nose arc, and no rock in the way.
-                if self.cooldown[i] <= 0.0 && target_d2 < RANGE2 {
+                if cooldown <= 0.0 && target_d2 < RANGE2 {
                     let to = [self.px[j], self.py[j]];
                     let dist = target_d2.sqrt().max(1e-6);
                     let on_nose = (hx * (to[0] - x) + hy * (to[1] - y)) / dist > ARC;
                     if on_nose && !shot_blocked(&self.rocks, [x, y], to) {
-                        self.damage[j] += 1.0;
+                        fired_at = j as u32;
                         let jitter = hash01(self.seed, i as u64, self.step_no);
-                        self.cooldown[i] = COOLDOWN * (0.8 + 0.4 * jitter);
-                        self.shots.push(Shot {
-                            from: [x, y],
-                            to,
-                            team: t as u8,
-                        });
+                        cooldown = COOLDOWN * (0.8 + 0.4 * jitter);
                     }
                 }
             } else {
@@ -625,7 +731,7 @@ impl Flock {
                 sx += ox * 0.6;
                 sy += oy * 0.6;
             }
-            self.cooldown[i] -= DT;
+            cooldown -= DT;
 
             // Soft walls.
             if x < WALL {
@@ -691,38 +797,15 @@ impl Flock {
                     }
                 }
             }
-            self.nx[i] = nx;
-            self.ny[i] = ny;
-            self.nvx[i] = nvx;
-            self.nvy[i] = nvy;
-        }
-
-        // Everyone has acted on the same picture of the world; now move them
-        // and apply the damage, so shots are simultaneous.
-        for i in 0..n {
-            if !self.alive[i] {
-                continue;
-            }
-            self.px[i] = self.nx[i];
-            self.py[i] = self.ny[i];
-            self.vx[i] = self.nvx[i];
-            self.vy[i] = self.nvy[i];
-            if self.damage[i] > 0.0 {
-                self.hp[i] -= self.damage[i];
-                self.damage[i] = 0.0;
-                if self.hp[i] <= 0.0 {
-                    self.alive[i] = false;
-                    self.count[self.team[i] as usize] -= 1;
-                    self.deaths.push(Death {
-                        at: [self.px[i], self.py[i]],
-                        team: self.team[i],
-                    });
-                }
+            Act {
+                x: nx,
+                y: ny,
+                vx: nvx,
+                vy: nvy,
+                cooldown,
+                fired_at,
             }
         }
-
-        self.time += DT;
-        self.step_no += 1;
     }
 }
 
@@ -773,6 +856,32 @@ mod tests {
         );
         assert!(flock.time < TIME_LIMIT, "ran to the time limit");
         assert!(flock.count[0] == 0 || flock.count[1] == 0);
+    }
+
+    /// Sharing the step out across threads must never change a battle.
+    #[test]
+    fn the_thread_count_never_changes_the_result() {
+        let cfg = Config {
+            size: [900, 700],
+            rocks: 4,
+            formation: [Formation::Wedge, Formation::Ring],
+            ..small(5)
+        };
+        let run = |threads: usize| {
+            let mut flock = Flock::new(&cfg);
+            flock.threads = threads;
+            let mut shots = 0;
+            for _ in 0..400 {
+                flock.step();
+                shots += flock.shots.len();
+            }
+            (flock.checksum(), flock.count, shots)
+        };
+        let single = run(1);
+        assert!(single.2 > 0, "nobody fired");
+        for threads in [2, 3, 5, 16] {
+            assert_eq!(run(threads), single, "{threads} threads");
+        }
     }
 
     /// The regression test for the prototype's fairness bug, where an

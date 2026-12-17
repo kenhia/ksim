@@ -13,8 +13,8 @@ try it.
 
 ## Status
 
-The flocking combat sim runs natively on Windows and Linux. The step is
-single-threaded for now and holds 60 fps to roughly 6,000 drones a side.
+The flocking combat sim runs natively on Windows and Linux. The step runs on every core; the window holds 60 fps to roughly 12,000 drones
+a side on a desktop GPU.
 
 | Crate | What it is |
 |---|---|

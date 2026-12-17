@@ -65,8 +65,8 @@ headless. The first sim is flocking drone combat. korg project: `ksim`.
 
 **Status: the first sim runs.** Three crates: `ksim-flock` (the flocking
 combat rules, no dependencies), `ksim-run` (headless battles, doctrine matrix,
-benchmark) and `ksim-shell` (the window; binary `ksim`). The step is still
-single-threaded.
+benchmark) and `ksim-shell` (the window; binary `ksim`). The step runs on
+every core.
 
 ### Decisions already made (do not reopen without Ken)
 
@@ -122,4 +122,8 @@ single-threaded.
 - **The window keeps `Setup` (what the controls say, Random included) apart
   from `Config` (one concrete battle).** Random never reaches `ksim-flock`;
   every random pick is a function of the battle seed.
+- **A step is decide, then apply.** `Flock::act` only reads and may run on any
+  thread; everything that writes happens afterwards in a serial pass in drone
+  order. Keep new rules on the right side of that line, or results start to
+  depend on the thread count (there is a test).
 - This is a public repo: no host addresses, tailnet names or tokens in it.
