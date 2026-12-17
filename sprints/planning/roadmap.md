@@ -7,16 +7,15 @@
 
 - Nothing in flight. Sprints 001 (native port), 002 (varied battles, unequal
   fleets, session stats), 003 (multithreaded step), 004 (settings flyout, the
-  field fills the window) and 005 (rocks bounce and break up) are done; see
-  `sprints/`.
+  field fills the window), 005 (rocks bounce and break up) and 006 (asteroid
+  flow) are done; see `sprints/`.
 
 ## Next
 
 - Decide the project's single home machine and deploy with `knarr` (after
   Ken's Christmas 2026 trip; until then there are two working clones).
-- Rocks, two more sprints: an asteroid flow crossing the field (korg 5501),
-  then static barriers including the pinwheel layout (korg 5502). Mazes and
-  rooms need pathfinding and are not planned yet.
+- Rocks, one more sprint: static barriers including the pinwheel layout
+  (korg 5502). Mazes and rooms need pathfinding and are not planned yet.
 - Drawing is now the limit at large fleets, not the step: tracers and
   explosions are drawn on the CPU (korg 5492). GPU compute for the step is
   not needed: it fits a 60 fps frame at 50,000 a side.

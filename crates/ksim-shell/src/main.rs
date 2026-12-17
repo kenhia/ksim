@@ -4,7 +4,7 @@
 //! [`scene::Scene`] supplies everything specific to one simulation.
 //!
 //! ```text
-//! ksim [--fleet N] [--speed 1|2|4|8] [--settings] [--wait] [--no-stats] [--no-graph]
+//! ksim [--fleet N] [--flow] [--speed 1|2|4|8] [--settings] [--wait] [--no-stats] [--no-graph]
 //!      [--exit-after SECONDS] [--screenshot FILE.png [--at SECONDS]]
 //! ```
 //!
@@ -50,6 +50,8 @@ struct Options {
     fleet: Option<usize>,
     /// Everything random even with `--fleet`. Kept from when it was not the default.
     random: bool,
+    /// With `--fleet`, play the fixed battle in an asteroid flow.
+    flow: bool,
     /// Open the settings in a run that would otherwise skip them.
     settings: bool,
     /// Keep the ten second wait in a run that would otherwise skip it.
@@ -88,6 +90,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--screenshot" => options.screenshot = Some(PathBuf::from(value()?)),
             "--at" => options.screenshot_at = seconds(value()?)?,
             "--random" => options.random = true,
+            "--flow" => options.flow = true,
             "--settings" => options.settings = true,
             "--wait" => options.wait = true,
             "--no-stats" => options.no_stats = true,
@@ -430,7 +433,7 @@ fn main() -> ExitCode {
     let options = match parse_options(&args) {
         Ok(options) => options,
         Err(message) => {
-            eprintln!("error: {message}\nusage: ksim [--fleet N] [--speed N] [--settings] [--no-stats] [--no-graph] [--exit-after SECONDS] [--screenshot FILE.png [--at SECONDS]]");
+            eprintln!("error: {message}\nusage: ksim [--fleet N] [--flow] [--speed N] [--settings] [--no-stats] [--no-graph] [--exit-after SECONDS] [--screenshot FILE.png [--at SECONDS]]");
             return ExitCode::FAILURE;
         }
     };
@@ -440,7 +443,7 @@ fn main() -> ExitCode {
             .with_inner_size([1280.0, 800.0]),
         ..Default::default()
     };
-    let (random, fleet) = (options.random, options.fleet);
+    let (random, fleet, flow) = (options.random, options.fleet, options.flow);
     let result = eframe::run_native(
         "ksim",
         native,
@@ -457,7 +460,7 @@ fn main() -> ExitCode {
             darts::install(render_state);
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
             Ok(Box::new(Shell::new(
-                Box::new(flock_scene::FlockScene::new(random, fleet)),
+                Box::new(flock_scene::FlockScene::new(random, fleet, flow)),
                 options,
             )))
         }),
