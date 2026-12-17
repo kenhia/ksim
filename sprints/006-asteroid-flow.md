@@ -74,7 +74,14 @@ drifting rocks whatever the slider says.
   `91bb3e7a7cc8eca6`; `--seed 5 --rocks 4 --flow 1 --size 2998x2248
   --per-side 6000` is `ca73b83c5cdf03e9`.
 
-KOMARCHY
+- Both checksums are the same on komarchy.
+- Time per step with a flow: cleo 0.76 ms at 1,500 a side and 2.00 ms at
+  6,000 a side; komarchy 0.92 ms and 2.32 ms. The flow costs nothing that
+  shows: 6,000 a side with 12 plain rocks was 2.01 ms on cleo.
+- In the window, `ksim --fleet 1500 --flow` for 22 seconds: cleo 100 fps,
+  0.73 ms a step; komarchy 60 fps, 0.80 ms a step. Both are the displays'
+  own limits, as before.
+
 
 ## Repaired in passing
 
