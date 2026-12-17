@@ -14,8 +14,11 @@
 
 - Decide the project's single home machine and deploy with `knarr` (after
   Ken's Christmas 2026 trip; until then there are two working clones).
-- Mazes and a room with doors: these need pathfinding, which the drones do
-  not have. Whether to build it is Ken's call after watching the pinwheel.
+- Mixed fields: barriers together with rocks or an asteroid flow, and a
+  Random default that produces the mixes (korg 5506). Both affect drones;
+  rocks and barriers ignore each other.
+- Pathfinding, then mazes and a room with doors (korg 5507).
+- Moving barriers: doors that open and close (korg 5508).
 - Drawing is now the limit at large fleets, not the step: tracers and
   explosions are drawn on the CPU (korg 5492). At 50,000 a side the step fits a
   60 fps frame only on a field big enough to spread the fleets out; packed

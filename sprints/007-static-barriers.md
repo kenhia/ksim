@@ -87,5 +87,6 @@ ends; a layout that has them will trap drones, and that needs pathfinding.
 
 ## Follow-ups
 
-- Mazes and a room with doors are not planned. They need pathfinding;
-  whether to build it is Ken's call after watching the pinwheel.
+- Filed after Ken watched it: mixed fields, barriers with rocks or a flow
+  (korg 5506); pathfinding, then mazes and a room with doors (korg 5507);
+  moving barriers, doors that open and close (korg 5508).
