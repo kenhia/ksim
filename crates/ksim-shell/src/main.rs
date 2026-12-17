@@ -33,12 +33,18 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const BACKGROUND: egui::Color32 = egui::Color32::from_rgb(7, 10, 16);
 /// At most this many steps of catching up per frame, before speed is applied.
 /// A slow frame then slows the battle down instead of snowballing.
 const MAX_CATCH_UP: usize = 4;
+/// Stepping stops for the frame once it has taken this long, however many
+/// steps are owed. A step slower than a frame would otherwise be run several
+/// times a frame to catch up, and the picture would all but stop.
+const STEP_BUDGET: Duration = Duration::from_millis(12);
+/// The frame rate on show is frames counted over at least this long.
+const FPS_WINDOW: Duration = Duration::from_millis(500);
 /// Seconds the settings stay up at launch before the battles start by themselves.
 const LAUNCH_WAIT: f32 = 10.0;
 const SPEEDS: [usize; 4] = [1, 2, 4, 8];
@@ -160,6 +166,8 @@ struct Shell {
     /// The frame rate and step cost on show: held while a result is up.
     shown: (f32, f32),
     frames: u64,
+    /// When the frames now being counted for `fps` began, and how many.
+    counting: (Instant, u32),
     steps: u64,
     started: Instant,
     screenshot_requested: bool,
@@ -184,6 +192,7 @@ impl Shell {
             fps: 60.0,
             step_ms: 0.0,
             frames: 0,
+            counting: (Instant::now(), 0),
             steps: 0,
             started: Instant::now(),
             screenshot_requested: false,
@@ -200,12 +209,19 @@ impl Shell {
         let steps = owed.min(MAX_CATCH_UP) * self.speed;
         if steps > 0 {
             let began = Instant::now();
-            for _ in 0..steps {
+            let mut done = 0;
+            while done < steps {
                 self.scene.step();
+                done += 1;
+                if began.elapsed() > STEP_BUDGET {
+                    break;
+                }
             }
-            let each = began.elapsed().as_secs_f32() * 1000.0 / steps as f32;
-            self.step_ms += (each - self.step_ms) * 0.05;
-            self.steps += steps as u64;
+            let spent = began.elapsed().as_secs_f32();
+            let each = spent * 1000.0 / done as f32;
+            // Smoothed over about a third of a second, at any frame rate.
+            self.step_ms += (each - self.step_ms) * (spent * 3.0).clamp(0.05, 1.0);
+            self.steps += done as u64;
         }
         self.scene.tick(dt);
     }
@@ -394,7 +410,14 @@ impl eframe::App for Shell {
         let ctx = ui.ctx().clone();
         let dt = ui.input(|i| i.stable_dt.min(0.1));
         self.frames += 1;
-        self.fps += (1.0 / dt.max(1e-4) - self.fps) * 0.05;
+        // Frames counted against the clock: what was really drawn. `dt` will
+        // not do, as it is capped to keep the simulation steady.
+        self.counting.1 += 1;
+        let counted = self.counting.0.elapsed();
+        if counted >= FPS_WINDOW {
+            self.fps = self.counting.1 as f32 / counted.as_secs_f32();
+            self.counting = (Instant::now(), 0);
+        }
         self.input(&ctx, dt);
 
         egui::CentralPanel::default()

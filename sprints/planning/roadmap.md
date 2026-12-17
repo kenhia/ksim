@@ -17,8 +17,10 @@
 - Rocks, one more sprint: static barriers including the pinwheel layout
   (korg 5502). Mazes and rooms need pathfinding and are not planned yet.
 - Drawing is now the limit at large fleets, not the step: tracers and
-  explosions are drawn on the CPU (korg 5492). GPU compute for the step is
-  not needed: it fits a 60 fps frame at 50,000 a side.
+  explosions are drawn on the CPU (korg 5492). At 50,000 a side the step fits a
+  60 fps frame only on a field big enough to spread the fleets out; packed
+  into a window-sized field it takes 100 ms or more (measured on cleo after
+  sprint 006).
 - Balance: Phalanx loses to Pincer 0 of 16 and Skirmish wins little, so
   retreat and tight formation do not yet pay for themselves. `just matrix` is
   the tool for this.
