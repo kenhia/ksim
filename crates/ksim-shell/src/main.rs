@@ -4,13 +4,22 @@
 //! [`scene::Scene`] supplies everything specific to one simulation.
 //!
 //! ```text
-//! ksim [--random] [--fleet N] [--speed 1|2|4|8]|2|4|8]
+//! ksim [--fleet N] [--speed 1|2|4|8] [--settings] [--wait] [--no-stats] [--no-graph]
 //!      [--exit-after SECONDS] [--screenshot FILE.png [--at SECONDS]]
 //! ```
 //!
-//! `--random` starts with every random option on. The rest exist so the
-//! window can be checked without anyone watching:
-//! run for a few seconds, save a frame, print what happened, and exit.
+//! With no options the settings are shown for ten seconds and then a session
+//! of random battles starts. The field fills the window; everything else is
+//! drawn over it.
+//!
+//! Keys: Tab or Esc settings, Space pause, R new battle, S statistics,
+//! G graph, and 1 2 4 8 for speed.
+//!
+//! `--fleet N` plays one fixed battle at that size, for timing. That, and
+//! `--exit-after` and `--screenshot`, skip the ten second wait, so the window
+//! can be checked without anyone watching: run for a few seconds, save a
+//! frame, print what happened, and exit.
+//! `--settings` and `--wait` put the settings and the wait back for such a run.
 
 mod darts;
 mod flock_scene;
@@ -19,7 +28,7 @@ mod scene;
 
 use eframe::egui;
 use eframe::egui_wgpu;
-use scene::{Scene, View};
+use scene::{Hud, Scene, View};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,18 +39,35 @@ const BACKGROUND: egui::Color32 = egui::Color32::from_rgb(7, 10, 16);
 /// At most this many steps of catching up per frame, before speed is applied.
 /// A slow frame then slows the battle down instead of snowballing.
 const MAX_CATCH_UP: usize = 4;
+/// Seconds the settings stay up at launch before the battles start by themselves.
+const LAUNCH_WAIT: f32 = 10.0;
+const SPEEDS: [usize; 4] = [1, 2, 4, 8];
+const KEYS: &str = "Tab settings · Space pause · R new battle · S stats · G graph · 1 2 4 8 speed";
 
 #[derive(Default)]
 struct Options {
     /// Starting fleet size for both sides, in place of one chosen to suit the window.
     fleet: Option<usize>,
-    /// Start with every random option on.
+    /// Everything random even with `--fleet`. Kept from when it was not the default.
     random: bool,
+    /// Open the settings in a run that would otherwise skip them.
+    settings: bool,
+    /// Keep the ten second wait in a run that would otherwise skip it.
+    wait: bool,
+    no_stats: bool,
+    no_graph: bool,
     /// Starting speed multiplier.
     speed: usize,
     exit_after: Option<f32>,
     screenshot: Option<PathBuf>,
     screenshot_at: f32,
+}
+
+impl Options {
+    /// A run nobody is watching, or a timing run: no waiting at launch.
+    fn unattended(&self) -> bool {
+        self.exit_after.is_some() || self.screenshot.is_some() || self.fleet.is_some()
+    }
 }
 
 fn parse_options(args: &[String]) -> Result<Options, String> {
@@ -62,6 +88,10 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--screenshot" => options.screenshot = Some(PathBuf::from(value()?)),
             "--at" => options.screenshot_at = seconds(value()?)?,
             "--random" => options.random = true,
+            "--settings" => options.settings = true,
+            "--wait" => options.wait = true,
+            "--no-stats" => options.no_stats = true,
+            "--no-graph" => options.no_graph = true,
             "--fleet" => {
                 let v = value()?;
                 let size = v
@@ -82,6 +112,23 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     Ok(options)
 }
 
+/// Run the launch countdown for one frame. Any input stops it for good;
+/// otherwise it returns true on the frame it runs out.
+fn run_down(countdown: &mut Option<f32>, touched: bool, dt: f32) -> bool {
+    if touched {
+        *countdown = None;
+    }
+    let Some(left) = countdown else {
+        return false;
+    };
+    *left -= dt;
+    let over = *left <= 0.0;
+    if over {
+        *countdown = None;
+    }
+    over
+}
+
 fn save_screenshot(path: &PathBuf, image: &egui::ColorImage) -> std::io::Result<()> {
     let rgb: Vec<u8> = image
         .pixels()
@@ -96,11 +143,19 @@ struct Shell {
     scene: Box<dyn Scene>,
     options: Options,
     paused: bool,
+    /// The settings are open, which also holds the sim still.
+    flyout: bool,
+    /// Seconds until the settings close by themselves; only at launch.
+    countdown: Option<f32>,
+    show_stats: bool,
+    show_graph: bool,
     speed: usize,
     /// Simulated time owed to the scene, in seconds.
     backlog: f32,
     fps: f32,
     step_ms: f32,
+    /// The frame rate and step cost on show: held while a result is up.
+    shown: (f32, f32),
     frames: u64,
     steps: u64,
     started: Instant,
@@ -111,8 +166,14 @@ struct Shell {
 
 impl Shell {
     fn new(scene: Box<dyn Scene>, options: Options) -> Self {
+        let waiting = options.wait || !options.unattended();
         Shell {
             speed: options.speed,
+            flyout: waiting || options.settings,
+            countdown: waiting.then_some(LAUNCH_WAIT),
+            show_stats: !options.no_stats,
+            show_graph: !options.no_graph,
+            shown: (60.0, 0.0),
             scene,
             options,
             paused: false,
@@ -146,39 +207,112 @@ impl Shell {
         self.scene.tick(dt);
     }
 
-    fn controls(&mut self, ui: &mut egui::Ui) {
-        self.scene.controls(ui);
-        ui.separator();
-        if ui
-            .button(if self.paused { "Resume" } else { "Pause" })
-            .on_hover_text("Space")
-            .clicked()
-        {
+    fn set_flyout(&mut self, open: bool) {
+        if self.flyout && !open {
+            self.scene.settings_closed();
+        }
+        self.flyout = open;
+        self.countdown = None;
+    }
+
+    /// Keys and the launch countdown.
+    fn input(&mut self, ctx: &egui::Context, dt: f32) {
+        use egui::Key;
+        let typing = ctx.egui_wants_keyboard_input();
+        let (pressed, touched) = ctx.input(|i| {
+            let keys = [
+                Key::Tab,
+                Key::Escape,
+                Key::Space,
+                Key::R,
+                Key::S,
+                Key::G,
+                Key::Num1,
+                Key::Num2,
+                Key::Num4,
+                Key::Num8,
+            ];
+            let touched = i.pointer.any_pressed()
+                || i.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key { pressed: true, .. } | egui::Event::MouseWheel { .. }
+                    )
+                });
+            (keys.map(|key| i.key_pressed(key)), touched)
+        });
+        if run_down(&mut self.countdown, touched, dt) {
+            self.set_flyout(false);
+        }
+        if typing {
+            return;
+        }
+        let [tab, escape, space, restart, stats, graph, speeds @ ..] = pressed;
+        if tab || escape {
+            self.set_flyout(!self.flyout);
+        }
+        if space {
             self.paused = !self.paused;
         }
-        egui::ComboBox::from_id_salt("speed")
-            .selected_text(format!("{}×", self.speed))
-            .width(44.0)
-            .show_ui(ui, |ui| {
-                for speed in [1, 2, 4, 8] {
-                    ui.selectable_value(&mut self.speed, speed, format!("{speed}×"));
-                }
-            });
+        if restart {
+            self.scene.restart();
+        }
+        self.show_stats ^= stats;
+        self.show_graph ^= graph;
+        for (speed, pressed) in SPEEDS.into_iter().zip(speeds) {
+            if pressed {
+                self.speed = speed;
+            }
+        }
+    }
+
+    fn settings(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Settings");
+        ui.add_space(4.0);
+        self.scene.settings(ui);
+        ui.horizontal(|ui| {
+            ui.label("speed");
+            for speed in SPEEDS {
+                ui.selectable_value(&mut self.speed, speed, format!("{speed}×"));
+            }
+        });
         ui.separator();
-        let status = format!(
-            "{:.0} fps · {:.2} ms/step · {}",
-            self.fps,
-            self.step_ms,
-            self.scene.status()
-        );
-        ui.label(egui::RichText::new(status).weak());
+        let (mut close, mut restart) = (false, false);
+        ui.horizontal(|ui| {
+            let label = if self.countdown.is_some() {
+                "Start"
+            } else {
+                "Close"
+            };
+            close = ui.button(label).on_hover_text("Tab or Esc").clicked();
+            restart = ui
+                .button("New battle")
+                .on_hover_text("Start a new battle now with these settings (R)")
+                .clicked();
+        });
+        if let Some(left) = self.countdown {
+            ui.label(format!(
+                "Starting in {:.0} s. Click or press a key to stay here.",
+                left.ceil()
+            ));
+        }
+        ui.label(egui::RichText::new(KEYS).weak().small());
+        if restart {
+            self.scene.restart();
+        }
+        if close || restart {
+            self.set_flyout(false);
+        }
     }
 
     fn canvas(&mut self, ui: &mut egui::Ui, dt: f32) {
         let (rect, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
         self.scene.set_canvas([rect.width(), rect.height()]);
-        if !self.paused {
+        if !self.paused && !self.flyout {
             self.advance(dt);
+        }
+        if !self.scene.frozen() {
+            self.shown = (self.fps, self.step_ms);
         }
         let view = View::fit(rect, self.scene.world());
         let painter = ui.painter_at(rect);
@@ -191,7 +325,22 @@ impl Shell {
             size: 1.0,
         };
         painter.add(egui_wgpu::Callback::new_paint_callback(rect, callback));
-        self.scene.overlay(&painter, &view);
+        let hud = Hud {
+            stats: self.show_stats,
+            graph: self.show_graph,
+            fps: self.shown.0,
+            step_ms: self.shown.1,
+        };
+        self.scene.overlay(&painter, &view, &hud);
+        if self.paused && !self.flyout {
+            painter.text(
+                rect.center_top() + egui::vec2(0.0, 12.0),
+                egui::Align2::CENTER_TOP,
+                "paused (Space)",
+                egui::FontId::proportional(14.0),
+                egui::Color32::from_gray(170),
+            );
+        }
     }
 
     /// The unattended run: save a frame, report, close.
@@ -240,28 +389,36 @@ impl Shell {
 impl eframe::App for Shell {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let (dt, space, restart) = ui.input(|i| {
-            (
-                i.stable_dt.min(0.1),
-                i.key_pressed(egui::Key::Space),
-                i.key_pressed(egui::Key::R),
-            )
-        });
+        let dt = ui.input(|i| i.stable_dt.min(0.1));
         self.frames += 1;
         self.fps += (1.0 / dt.max(1e-4) - self.fps) * 0.05;
-        if space {
-            self.paused = !self.paused;
-        }
-        if restart {
-            self.scene.restart();
-        }
+        self.input(&ctx, dt);
 
-        egui::Panel::top("controls").show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| self.controls(ui));
-        });
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(BACKGROUND))
             .show(ui, |ui| self.canvas(ui, dt));
+
+        let corner = egui::Align2::LEFT_TOP;
+        if self.flyout {
+            egui::Window::new("settings")
+                .title_bar(false)
+                .resizable(false)
+                .anchor(corner, [10.0, 10.0])
+                .default_width(540.0)
+                .show(&ctx, |ui| self.settings(ui));
+        } else {
+            let open = egui::Area::new(egui::Id::unique("open settings"))
+                .anchor(corner, [10.0, 10.0])
+                .show(&ctx, |ui| {
+                    ui.button(egui::RichText::new("Settings").weak())
+                        .on_hover_text(KEYS)
+                        .clicked()
+                })
+                .inner;
+            if open {
+                self.set_flyout(true);
+            }
+        }
 
         self.unattended(&ctx);
         ctx.request_repaint();
@@ -273,7 +430,7 @@ fn main() -> ExitCode {
     let options = match parse_options(&args) {
         Ok(options) => options,
         Err(message) => {
-            eprintln!("error: {message}\nusage: ksim [--random] [--fleet N] [--speed N] [--exit-after SECONDS] [--screenshot FILE.png [--at SECONDS]]");
+            eprintln!("error: {message}\nusage: ksim [--fleet N] [--speed N] [--settings] [--no-stats] [--no-graph] [--exit-after SECONDS] [--screenshot FILE.png [--at SECONDS]]");
             return ExitCode::FAILURE;
         }
     };
@@ -341,6 +498,25 @@ mod tests {
         let fast = parse_options(&strings(&["--random", "--speed", "4"])).unwrap();
         assert!(fast.random && fast.speed == 4);
         assert!(parse_options(&strings(&["--speed", "3"])).is_err());
+        assert!(!plain.unattended());
+        assert!(options.unattended() && !fast.unattended());
+        let timing = parse_options(&strings(&["--fleet", "900", "--no-graph"])).unwrap();
+        assert!(timing.unattended() && timing.no_graph && !timing.no_stats);
+    }
+
+    #[test]
+    fn the_launch_countdown_runs_out_once_unless_touched() {
+        let mut countdown = Some(1.0);
+        assert!(!run_down(&mut countdown, false, 0.4));
+        assert!(!run_down(&mut countdown, false, 0.4));
+        assert!(run_down(&mut countdown, false, 0.4));
+        assert_eq!(countdown, None);
+        assert!(!run_down(&mut countdown, false, 0.4));
+
+        let mut countdown = Some(1.0);
+        assert!(!run_down(&mut countdown, true, 0.4));
+        assert_eq!(countdown, None);
+        assert!(!run_down(&mut countdown, false, 5.0));
     }
 
     #[test]

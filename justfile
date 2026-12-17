@@ -16,7 +16,7 @@ check:
 fmt:
     cargo fmt
 
-# Open the ksim window (e.g. `just run --random`)
+# Open the ksim window (e.g. `just run --fleet 3000`)
 run *ARGS:
     cargo run --release -p ksim-shell -- {{ARGS}}
 

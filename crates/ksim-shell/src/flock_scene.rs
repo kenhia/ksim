@@ -1,7 +1,7 @@
 //! The flocking drone combat sim, as the shell sees it.
 
 use crate::darts::Dart;
-use crate::scene::{Scene, View};
+use crate::scene::{Hud, Scene, View};
 use eframe::egui::{self, Color32};
 use ksim_flock::{
     hash01, Config, Death, Doctrine, Flock, Formation, Outcome, Shot, Tally, DT, TIME_LIMIT,
@@ -32,6 +32,9 @@ const HISTORY_EVERY: u64 = 8;
 const MAX_TRACERS: usize = 8000;
 /// A randomised fleet is at least this fraction of its slider value.
 const SMALLEST_RANDOM_FLEET: f32 = 0.2;
+/// The largest fleet and the most rocks an untouched window plays with.
+const LAUNCH_FLEET: usize = 1500;
+const LAUNCH_ROCKS: usize = 12;
 
 /// What the controls say. `None` in a picker means "Random": a fresh choice
 /// every battle.
@@ -45,9 +48,39 @@ struct Setup {
     /// Number of rocks; the upper limit when `random_rocks` is on.
     rocks: usize,
     random_rocks: bool,
+    /// Put a doctrine change into the battle in progress when the settings
+    /// close, instead of waiting for the next battle.
+    apply_now: bool,
 }
 
 impl Setup {
+    /// What an untouched window plays: everything random.
+    fn launch() -> Setup {
+        Setup {
+            doctrine: [None; 2],
+            formation: [None; 2],
+            size: [LAUNCH_FLEET; 2],
+            random_sizes: true,
+            rocks: LAUNCH_ROCKS,
+            random_rocks: true,
+            apply_now: false,
+        }
+    }
+
+    /// One fixed battle at a given fleet size, for timing runs that have to
+    /// be comparable from one day to the next.
+    fn reference(fleet: usize) -> Setup {
+        Setup {
+            doctrine: [Some(Doctrine::SWARM), Some(Doctrine::PINCER)],
+            formation: [Some(Formation::Wedge), Some(Formation::Squadrons)],
+            size: [fleet; 2],
+            random_sizes: false,
+            rocks: 5,
+            random_rocks: false,
+            apply_now: false,
+        }
+    }
+
     /// Turn the controls into one concrete battle. Every random choice is a
     /// function of the seed, so a battle replays from its seed and setup.
     fn resolve(&self, seed: u64, field: [f32; 2]) -> Config {
@@ -135,8 +168,6 @@ pub struct FlockScene {
     canvas: [f32; 2],
     /// False until the first battle has been sized to the real canvas.
     sized: bool,
-    /// Whether that first battle also picks a fleet to suit the canvas.
-    auto_size: bool,
     tracers: Vec<(Shot, f32)>,
     booms: Vec<(Death, f32)>,
     history: Vec<[usize; 2]>,
@@ -150,24 +181,17 @@ pub struct FlockScene {
 }
 
 impl FlockScene {
-    /// `random` starts with every random option switched on. `fleet` sets both
-    /// sides' size; without it the first battle is sized to suit the window.
+    /// Everything is random unless `fleet` is given, which asks for the fixed
+    /// reference battle at that size. `random` overrides that: the fleet is
+    /// then the largest a side can be.
     pub fn new(random: bool, fleet: Option<usize>) -> Self {
-        let setup = Setup {
-            doctrine: if random {
-                [None; 2]
-            } else {
-                [Some(Doctrine::SWARM), Some(Doctrine::PINCER)]
+        let setup = match fleet {
+            Some(fleet) if !random => Setup::reference(fleet),
+            Some(fleet) => Setup {
+                size: [fleet; 2],
+                ..Setup::launch()
             },
-            formation: if random {
-                [None; 2]
-            } else {
-                [Some(Formation::Wedge), Some(Formation::Squadrons)]
-            },
-            size: [fleet.unwrap_or(700); 2],
-            random_sizes: random,
-            rocks: if random { 8 } else { 5 },
-            random_rocks: random,
+            None => Setup::launch(),
         };
         let cfg = setup.resolve(1, [1024.0, 768.0]);
         FlockScene {
@@ -177,7 +201,6 @@ impl FlockScene {
             seed: 1,
             canvas: [0.0; 2],
             sized: false,
-            auto_size: fleet.is_none(),
             tracers: Vec::new(),
             booms: Vec::new(),
             history: Vec::new(),
@@ -204,10 +227,10 @@ impl FlockScene {
         self.shown = 0.0;
     }
 
-    fn stats_panel(&self, painter: &egui::Painter, rect: egui::Rect) {
+    fn stats_panel(&self, painter: &egui::Painter, rect: egui::Rect, hud: &Hud) {
         let session = &self.session;
         let mono = egui::FontId::monospace(12.0);
-        let size = egui::vec2(252.0, 112.0);
+        let size = egui::vec2(252.0, 198.0);
         let panel = egui::Rect::from_min_size(
             egui::pos2(rect.right() - size.x - 10.0, rect.top() + 10.0),
             size,
@@ -237,7 +260,13 @@ impl FlockScene {
             format!("{} battles", session.battles)
         };
         label(y, &games);
+        pair(y, TEAM_NAME.map(str::to_string));
         y += 18.0;
+        // Once a battle is decided, every figure for it stands still.
+        let now = self.decided.map_or(self.flock.count, |d| d.tally.left);
+        label(y, "flying");
+        pair(y, now.map(|n| n.to_string()));
+        y += 16.0;
         label(y, "wins");
         pair(y, session.wins.map(|w| w.to_string()));
         y += 16.0;
@@ -260,6 +289,59 @@ impl FlockScene {
         pair(y, last.unwrap_or_else(dash));
         y += 18.0;
         label(y, "50% = fought evenly, for its size");
+        y += 24.0;
+        for line in self.battle_lines(hud) {
+            label(y, &line);
+            y += 16.0;
+        }
+    }
+
+    /// Strength over time, bottom left. Each side is drawn against the larger
+    /// starting fleet, so an outnumbered side starts lower.
+    fn graph(&self, painter: &egui::Painter, rect: egui::Rect) {
+        let size = egui::vec2(220.0, 56.0);
+        let graph = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 10.0, rect.bottom() - size.y - 16.0),
+            size,
+        );
+        painter.rect_filled(graph, 2.0, PANEL);
+        let span = (self.history.len().saturating_sub(1)).max(120) as f32;
+        let full = self.flock.start[0].max(self.flock.start[1]).max(1) as f32;
+        for team in 0..2 {
+            let line: Vec<egui::Pos2> = self
+                .history
+                .iter()
+                .enumerate()
+                .map(|(k, counts)| {
+                    let strength = counts[team] as f32 / full;
+                    egui::pos2(
+                        graph.left() + k as f32 / span * graph.width(),
+                        graph.bottom() - 2.0 - strength * (graph.height() - 4.0),
+                    )
+                })
+                .collect();
+            if line.len() > 1 {
+                painter.add(egui::Shape::line(line, egui::Stroke::new(1.0, TEAM[team])));
+            }
+        }
+    }
+
+    /// The battle in progress, in three short lines. Fixed once it is decided.
+    fn battle_lines(&self, hud: &Hud) -> [String; 3] {
+        let now = self.decided.map_or(self.flock.count, |d| d.tally.left);
+        [
+            format!("{:.0} fps · {:.2} ms/step", hud.fps, hud.step_ms),
+            format!(
+                "{} drones · {} rocks",
+                now[0] + now[1],
+                self.flock.rocks.len()
+            ),
+            format!(
+                "seed {} · {:.1} s",
+                self.seed,
+                self.decided.map_or(self.flock.time, |d| d.time)
+            ),
+        ]
     }
 }
 
@@ -276,8 +358,7 @@ fn picker<T: Copy + PartialEq>(
     options: &[T],
     name: impl Fn(T) -> &'static str,
     used: T,
-) -> bool {
-    let before = *value;
+) {
     let shown = match *value {
         Some(v) => name(v).to_string(),
         None => format!("Random: {}", name(used)),
@@ -291,75 +372,74 @@ fn picker<T: Copy + PartialEq>(
                 ui.selectable_value(value, Some(option), name(option));
             }
         });
-    *value != before
-}
-
-/// A slider whose change is only reported once the drag ends, so dragging
-/// does not restart the battle on every pixel.
-fn settled_slider(ui: &mut egui::Ui, slider: egui::Slider<'_>) -> bool {
-    let response = ui.add(slider);
-    response.drag_stopped() || (response.changed() && !response.dragged())
 }
 
 impl Scene for FlockScene {
-    fn controls(&mut self, ui: &mut egui::Ui) {
-        ui.spacing_mut().slider_width = 70.0;
-        let mut restart = false;
-        for team in 0..2 {
-            let count = egui::RichText::new(format!("{:>6}", self.flock.count[team]))
-                .color(TEAM[team])
-                .monospace();
-            ui.label(count);
-            let doctrine = &mut self.setup.doctrine[team];
-            let id = ["doctrine-a", "doctrine-b"][team];
-            if picker(
-                ui,
-                id,
-                doctrine,
-                &Doctrine::ALL,
-                |d| d.name,
-                self.cfg.doctrine[team],
-            ) {
-                match *doctrine {
-                    // A named doctrine can change mid-battle; it is only a set of weights.
-                    Some(chosen) => {
-                        self.cfg.doctrine[team] = chosen;
-                        self.flock.doctrine[team] = chosen;
-                    }
-                    None => restart = true,
+    fn settings(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().slider_width = 150.0;
+        let weak = |text: &str| egui::RichText::new(text).weak();
+        egui::Grid::new("fleets")
+            .num_columns(4)
+            .spacing([10.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("");
+                ui.label(weak("doctrine"));
+                ui.label(weak("formation"));
+                ui.label(weak("fleet size"));
+                ui.end_row();
+                for team in 0..2 {
+                    ui.label(
+                        egui::RichText::new(TEAM_NAME[team])
+                            .color(TEAM[team])
+                            .strong(),
+                    );
+                    let id = ["doctrine-a", "doctrine-b"][team];
+                    let used = self.cfg.doctrine[team];
+                    let doctrine = &mut self.setup.doctrine[team];
+                    picker(ui, id, doctrine, &Doctrine::ALL, |d| d.name, used);
+                    let id = ["formation-a", "formation-b"][team];
+                    let used = self.cfg.formation[team];
+                    let formation = &mut self.setup.formation[team];
+                    picker(ui, id, formation, &Formation::ALL, Formation::name, used);
+                    let size = &mut self.setup.size[team];
+                    ui.add(egui::Slider::new(size, 50..=50_000).logarithmic(true));
+                    ui.end_row();
                 }
-            }
-            let id = ["formation-a", "formation-b"][team];
-            let formation = &mut self.setup.formation[team];
-            let used = self.cfg.formation[team];
-            restart |= picker(ui, id, formation, &Formation::ALL, Formation::name, used);
-            let size = egui::Slider::new(&mut self.setup.size[team], 50..=50_000).logarithmic(true);
-            restart |= settled_slider(ui, size);
-            ui.separator();
-        }
-        restart |= ui
-            .checkbox(&mut self.setup.random_sizes, "random sizes")
-            .on_hover_text("Each battle, each side gets between 20% and 100% of its slider value")
-            .changed();
+            });
+        ui.checkbox(
+            &mut self.setup.random_sizes,
+            "random sizes: each battle, 20% to 100% of the size above",
+        );
+        ui.horizontal(|ui| {
+            ui.label("rocks");
+            ui.add(egui::Slider::new(&mut self.setup.rocks, 0..=12));
+            ui.checkbox(&mut self.setup.random_rocks, "random, up to this many");
+        });
         ui.separator();
-        ui.label("rocks");
-        let rocks = egui::Slider::new(&mut self.setup.rocks, 0..=12);
-        restart |= settled_slider(ui, rocks);
-        restart |= ui
-            .checkbox(&mut self.setup.random_rocks, "random rocks")
-            .on_hover_text("Each battle has between none and the slider's number of rocks")
-            .changed();
+        ui.checkbox(&mut self.setup.apply_now, "apply now");
+        ui.label(weak(
+            "Changes take effect at the next battle. With \"apply now\", a change of \
+             doctrine also goes into the battle in progress when this panel closes. \
+             Formation, fleet size and rocks always wait for the next battle.",
+        ));
         ui.separator();
-        if ui.button("Restart").on_hover_text("R").clicked() {
-            self.seed += 1;
-            restart = true;
-        }
         if ui.button("Reset stats").clicked() {
             self.session = Session::default();
         }
-        if restart {
-            self.begin();
+    }
+
+    fn settings_closed(&mut self) {
+        if self.setup.apply_now {
+            // Random stays whatever this battle's seed chose.
+            let field = [self.cfg.width, self.cfg.height];
+            let doctrine = self.setup.resolve(self.seed, field).doctrine;
+            self.cfg.doctrine = doctrine;
+            self.flock.doctrine = doctrine;
         }
+    }
+
+    fn frozen(&self) -> bool {
+        self.decided.is_some()
     }
 
     fn restart(&mut self) {
@@ -370,11 +450,6 @@ impl Scene for FlockScene {
     fn set_canvas(&mut self, size: [f32; 2]) {
         self.canvas = size;
         if !self.sized && size[0] > 1.0 && size[1] > 1.0 {
-            if self.auto_size {
-                // First battle: pick a fleet that suits the window.
-                let by_area = (size[0] * size[1] / 1200.0 / 100.0).round() as usize * 100;
-                self.setup.size = [by_area.clamp(300, 2500); 2];
-            }
             self.sized = true;
             self.begin();
         }
@@ -470,7 +545,7 @@ impl Scene for FlockScene {
         }
     }
 
-    fn overlay(&self, painter: &egui::Painter, view: &View) {
+    fn overlay(&self, painter: &egui::Painter, view: &View, hud: &Hud) {
         for (shot, age) in &self.tracers {
             let color = rgba(TRACER[shot.team as usize], 0.9 * (1.0 - age / TRACER_LIFE));
             painter.line_segment(
@@ -489,34 +564,11 @@ impl Scene for FlockScene {
         }
 
         let rect = view.rect;
-        self.stats_panel(painter, rect);
-
-        // Strength over time, bottom left. Each side is drawn against the
-        // larger starting fleet, so an outnumbered side starts lower.
-        let size = egui::vec2(220.0, 56.0);
-        let graph = egui::Rect::from_min_size(
-            egui::pos2(rect.left() + 10.0, rect.bottom() - size.y - 16.0),
-            size,
-        );
-        painter.rect_filled(graph, 2.0, PANEL);
-        let span = (self.history.len().saturating_sub(1)).max(120) as f32;
-        let full = self.flock.start[0].max(self.flock.start[1]).max(1) as f32;
-        for team in 0..2 {
-            let line: Vec<egui::Pos2> = self
-                .history
-                .iter()
-                .enumerate()
-                .map(|(k, counts)| {
-                    let strength = counts[team] as f32 / full;
-                    egui::pos2(
-                        graph.left() + k as f32 / span * graph.width(),
-                        graph.bottom() - 2.0 - strength * (graph.height() - 4.0),
-                    )
-                })
-                .collect();
-            if line.len() > 1 {
-                painter.add(egui::Shape::line(line, egui::Stroke::new(1.0, TEAM[team])));
-            }
+        if hud.stats {
+            self.stats_panel(painter, rect, hud);
+        }
+        if hud.graph {
+            self.graph(painter, rect);
         }
 
         // Balance of forces along the bottom edge.
@@ -612,6 +664,7 @@ mod tests {
             random_sizes: false,
             rocks: 6,
             random_rocks: false,
+            apply_now: false,
         }
     }
 
@@ -673,7 +726,7 @@ mod tests {
 
     #[test]
     fn the_result_is_fixed_once_the_battle_is_decided() {
-        let mut scene = FlockScene::new(false, None);
+        let mut scene = FlockScene::new(false, Some(50));
         scene.setup.size = [40, 60];
         scene.setup.rocks = 0;
         scene.begin();
@@ -692,6 +745,86 @@ mod tests {
         assert_eq!(scene.decided, decided);
         assert_eq!(scene.status(), status);
         assert_eq!(scene.session.battles, 1);
+    }
+
+    #[test]
+    fn the_stats_for_a_battle_stand_still_once_it_is_decided() {
+        let hud = Hud {
+            stats: true,
+            graph: true,
+            fps: 60.0,
+            step_ms: 0.5,
+        };
+        let mut scene = FlockScene::new(false, Some(50));
+        scene.setup.rocks = 0;
+        scene.begin();
+        let before = scene.battle_lines(&hud);
+        for _ in 0..12 {
+            scene.step();
+        }
+        assert!(!scene.frozen());
+        assert_ne!(scene.battle_lines(&hud), before, "the clock should run");
+        while !scene.frozen() {
+            scene.step();
+        }
+        let lines = scene.battle_lines(&hud);
+        for _ in 0..300 {
+            scene.step();
+        }
+        assert_eq!(scene.battle_lines(&hud), lines);
+    }
+
+    #[test]
+    fn an_untouched_window_plays_everything_random() {
+        let setup = FlockScene::new(false, None).setup;
+        assert_eq!(setup, Setup::launch());
+        assert_eq!((setup.doctrine, setup.formation), ([None; 2], [None; 2]));
+        assert_eq!((setup.size, setup.rocks), ([1500; 2], 12));
+        assert!(setup.random_sizes && setup.random_rocks && !setup.apply_now);
+        // A fleet size alone asks for the fixed battle used for timing.
+        assert_eq!(
+            FlockScene::new(false, Some(300)).setup,
+            Setup::reference(300)
+        );
+        let both = FlockScene::new(true, Some(300)).setup;
+        assert!(both.random_sizes && both.size == [300; 2]);
+    }
+
+    #[test]
+    fn a_doctrine_change_waits_for_the_next_battle_unless_applied_now() {
+        let mut scene = FlockScene::new(false, Some(60));
+        scene.begin();
+        for _ in 0..30 {
+            scene.step();
+        }
+        let (time, count) = (scene.flock.time, scene.flock.count);
+
+        scene.setup.doctrine[0] = Some(Doctrine::PHALANX);
+        scene.setup.formation[1] = Some(Formation::Ring);
+        scene.settings_closed();
+        assert_eq!(scene.flock.doctrine[0], Doctrine::SWARM);
+
+        scene.setup.apply_now = true;
+        scene.settings_closed();
+        assert_eq!(scene.flock.doctrine, [Doctrine::PHALANX, Doctrine::PINCER]);
+        assert_eq!(scene.cfg.doctrine[0], Doctrine::PHALANX);
+        // Live means live: the battle carried on, and nothing else changed.
+        assert_eq!((scene.flock.time, scene.flock.count), (time, count));
+        assert_eq!(scene.cfg.formation[1], Formation::Squadrons);
+
+        scene.restart();
+        assert_eq!(scene.cfg.formation[1], Formation::Ring);
+        assert_eq!(scene.flock.doctrine[0], Doctrine::PHALANX);
+    }
+
+    #[test]
+    fn applying_now_leaves_a_random_doctrine_as_the_seed_chose_it() {
+        let mut scene = FlockScene::new(false, None);
+        scene.begin();
+        let chosen = scene.flock.doctrine;
+        scene.setup.apply_now = true;
+        scene.settings_closed();
+        assert_eq!(scene.flock.doctrine, chosen);
     }
 
     #[test]

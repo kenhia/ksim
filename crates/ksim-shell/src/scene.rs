@@ -47,9 +47,30 @@ impl View {
     }
 }
 
+/// What the shell tells a scene about the heads-up display each frame.
+#[derive(Clone, Copy, Debug)]
+pub struct Hud {
+    /// Show the statistics panel.
+    pub stats: bool,
+    /// Show the graph.
+    pub graph: bool,
+    /// Frame rate and step cost. The shell stops updating these while the
+    /// scene says it is [`Scene::frozen`].
+    pub fps: f32,
+    pub step_ms: f32,
+}
+
 pub trait Scene {
-    /// Widgets for the top bar. The shell adds pause and speed itself.
-    fn controls(&mut self, ui: &mut egui::Ui);
+    /// Widgets for the settings flyout, laid out top to bottom. The sim is
+    /// paused while it is open. The shell adds speed and the buttons itself.
+    fn settings(&mut self, ui: &mut egui::Ui);
+
+    /// The flyout was closed and the sim is about to resume.
+    fn settings_closed(&mut self);
+
+    /// True while the scene is showing a finished result. The shell holds
+    /// the frame rate and step cost it reports still for as long.
+    fn frozen(&self) -> bool;
 
     /// Start again from the beginning.
     fn restart(&mut self);
@@ -78,9 +99,9 @@ pub trait Scene {
     fn underlay(&self, painter: &egui::Painter, view: &View);
 
     /// Drawn over the darts, with egui's painter.
-    fn overlay(&self, painter: &egui::Painter, view: &View);
+    fn overlay(&self, painter: &egui::Painter, view: &View, hud: &Hud);
 
-    /// A short line for the status bar.
+    /// A short line describing the state, for the unattended run's report.
     fn status(&self) -> String;
 }
 

@@ -84,10 +84,15 @@ every core.
 - `just check` is the gate: `cargo fmt --check`, clippy with warnings as
   errors, `cargo test`. Extend it; do not weaken it.
 - The toolchain is pinned in `rust-toolchain.toml`, mirrored from treecat.
-- `just run` opens the window (`just run --random` for varied battles);
-  `just battle`, `just matrix`, `just underdog` and `just bench` run headless. `ksim --exit-after 9 --screenshot f.png --at 7` runs the window
-  unattended and saves a frame, which is how to check it over ssh (on komarchy
-  set `XDG_RUNTIME_DIR` and `WAYLAND_DISPLAY` first).
+- `just run` opens the window: settings for ten seconds, then random battles.
+  `just battle`, `just matrix`, `just underdog` and `just bench` run headless.
+- `ksim --exit-after 9 --screenshot f.png --at 7` runs the window unattended
+  and saves a frame, which is how to check it over ssh (on komarchy set
+  `XDG_RUNTIME_DIR` and `WAYLAND_DISPLAY` first). Unattended runs skip the
+  ten second wait; `--settings` and `--wait` put the flyout and the wait back,
+  and `--no-stats` and `--no-graph` stand in for the S and G keys.
+- `ksim --fleet N` plays one fixed battle at that size. Use it for timing, so
+  figures stay comparable between sprints.
 - The dev profile is optimised (`opt-level = 2`) because an unoptimised
   simulation is unwatchable.
 
@@ -126,4 +131,7 @@ every core.
   thread; everything that writes happens afterwards in a serial pass in drone
   order. Keep new rules on the right side of that line, or results start to
   depend on the thread count (there is a test).
+- **Nothing in the window takes space from the field.** Settings, statistics
+  and the graph are drawn over it. Settings changed in the flyout wait for the
+  next battle; only doctrine can go into a running one ("apply now").
 - This is a public repo: no host addresses, tailnet names or tokens in it.
