@@ -2,8 +2,8 @@
 //!
 //! ```text
 //! ksim-run battle [--seed N] [--per-side N] [--na N] [--nb N] [--a NAME] [--b NAME]
-//!                 [--fa NAME] [--fb NAME] [--rocks N] [--size WxH]
-//! ksim-run usage: ksim-run <battle|matrix|underdog|bench> [options] [--seeds N] [--per-side N] [--rocks N] [--size WxH]
+//!                 [--fa NAME] [--fb NAME] [--rocks N] [--flow 1] [--size WxH]
+//! ksim-run matrix [--seeds N] [--per-side N] [--rocks N] [--size WxH]
 //! ksim-run underdog [--seeds N] [--small N] [--a NAME] [--b NAME]
 //! ksim-run bench  [--steps N] [--threads N]
 //! ```
@@ -19,7 +19,7 @@ const USAGE: &str = "\
 usage: ksim-run <battle|matrix|bench> [options]
 
   battle   play one battle and print the result
-           --seed N  --per-side N  --rocks N  --size WxH
+           --seed N  --per-side N  --rocks N  --flow 1  --size WxH
            --na N --nb N         fleet size for the left and right side
            --a NAME --b NAME     doctrine for the left and right side
            --fa NAME --fb NAME   formation for the left and right side
@@ -62,6 +62,7 @@ fn base_config(options: &Options) -> Result<Config, String> {
     let mut cfg = Config {
         size: [number(options, "per-side", 700)?; 2],
         rocks: number(options, "rocks", 0)?,
+        flow: number(options, "flow", 0u8)? != 0,
         seed: number(options, "seed", 1)?,
         ..Config::default()
     };
@@ -137,10 +138,11 @@ fn battle(options: &Options) -> Result<(), String> {
         cfg.size[1]
     );
     println!(
-        "field  {}x{}, {} rocks ({} at the end), seed {}",
+        "field  {}x{}, {} rocks{} ({} at the end), seed {}",
         cfg.width,
         cfg.height,
         cfg.rocks,
+        if cfg.flow { " and a flow" } else { "" },
         flock.rocks.len(),
         cfg.seed
     );

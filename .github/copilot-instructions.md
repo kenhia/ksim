@@ -92,7 +92,8 @@ every core.
   ten second wait; `--settings` and `--wait` put the flyout and the wait back,
   and `--no-stats` and `--no-graph` stand in for the S and G keys.
 - `ksim --fleet N` plays one fixed battle at that size. Use it for timing, so
-  figures stay comparable between sprints.
+  figures stay comparable between sprints. `--flow` puts that battle in an
+  asteroid flow.
 - The dev profile is optimised (`opt-level = 2`) because an unoptimised
   simulation is unwatchable.
 
@@ -135,6 +136,15 @@ every core.
   before anyone decides, drawing from their own random source in rock order.
   The number of rocks changes during a battle, up to `MAX_ROCKS`. Fragment
   directions avoid `sin` and `cos` on purpose, so they match on any machine.
+- **An asteroid flow's stream is a function of the seed and the rock's
+  number alone** (`Flock::stream_rock`), never of what has happened in the
+  battle. Stream rocks leave the field instead of wrapping; their pieces stay
+  as ordinary rocks, and a flow stops breaking rocks at `FLOW_LOOSE_ROCKS`
+  loose ones so the pieces cannot crowd the stream out. `Lane::pick` turns
+  the lane half way round half the time; that coin is what keeps a session
+  fair to both sides, so do not drop it.
+- **Incremental builds are off** (`Cargo.toml`). On cleo the incremental
+  cache was repeatedly left half-written and failed the link.
 - **Nothing in the window takes space from the field.** Settings, statistics
   and the graph are drawn over it. Settings changed in the flyout wait for the
   next battle; only doctrine can go into a running one ("apply now").

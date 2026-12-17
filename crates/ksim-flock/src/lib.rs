@@ -79,6 +79,17 @@ const ROCK_BOUNCE: f32 = 0.9;
 const ROCK_MAX_SPEED: f32 = 40.0;
 /// How far, in units a step, two overlapping rocks are eased apart.
 const ROCK_EASE: f32 = 0.6;
+/// Half the width of an asteroid flow's lane.
+const FLOW_HALF_WIDTH: f32 = 70.0;
+/// A flow keeps about this many rocks on the field, on a field big enough
+/// for them to be [`FLOW_SPACING`] apart.
+const FLOW_ROCKS: f32 = 16.0;
+const FLOW_SPACING: f32 = 80.0;
+/// What a stream rock's speed averages, in units a second.
+const FLOW_SPEED: f32 = 32.0;
+/// In a flow, rocks stop breaking once this many loose ones are drifting
+/// about, so the pieces never crowd the stream out of the field.
+pub const FLOW_LOOSE_ROCKS: usize = MAX_ROCKS / 2;
 /// A side below this fraction of its starting strength stops retreating.
 const LAST_STAND: f32 = 0.06;
 /// A battle still undecided after this many simulated seconds is called.
@@ -144,6 +155,8 @@ pub struct Config {
     pub formation: [Formation; 2],
     /// Number of drifting rocks.
     pub rocks: usize,
+    /// An asteroid flow: a stream of rocks crossing the field along one lane.
+    pub flow: bool,
     pub seed: u64,
 }
 
@@ -156,6 +169,7 @@ impl Default for Config {
             doctrine: [Doctrine::SWARM, Doctrine::PINCER],
             formation: [Formation::Block, Formation::Block],
             rocks: 0,
+            flow: false,
             seed: 1,
         }
     }
@@ -174,6 +188,84 @@ pub struct Rock {
     pub spin: f32,
     /// Outline radii as fractions of `radius`, evenly spaced. Cosmetic.
     pub outline: [f32; 11],
+    /// Part of an asteroid flow: it leaves the field instead of wrapping.
+    pub stream: bool,
+}
+
+/// The lane an asteroid flow follows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lane {
+    /// Where the middle of the lane meets the edge its rocks come in over.
+    pub entry: [f32; 2],
+    /// Unit direction of travel.
+    pub dir: [f32; 2],
+    /// Unit normal of the entry edge, pointing into the field.
+    pub inward: [f32; 2],
+}
+
+impl Lane {
+    /// The lane for a battle: a function of the seed and the field.
+    ///
+    /// A lane starts on the top or the right edge and passes near the centre.
+    /// Half the time it is then turned half way round, so it starts on the
+    /// bottom or the left instead. That makes a lane and its half-turn image
+    /// equally likely, and a half turn is what swaps the two sides: one
+    /// battle's lane may suit a side, a session's lanes do not.
+    pub fn pick(seed: u64, w: f32, h: f32) -> Lane {
+        let mut rng = Rng::new(seed ^ 0x464C_4F57_4C41_4E45);
+        let through = [w * (0.38 + 0.24 * rng.f32()), h * (0.38 + 0.24 * rng.f32())];
+        let along = 0.15 + 0.7 * rng.f32();
+        let (entry, inward) = if rng.f32() < 0.5 {
+            ([w * along, 0.0], [0.0, 1.0])
+        } else {
+            ([w, h * along], [-1.0, 0.0])
+        };
+        let (dx, dy, _) = unit(through[0] - entry[0], through[1] - entry[1]);
+        let lane = Lane {
+            entry,
+            dir: [dx, dy],
+            inward,
+        };
+        if rng.f32() < 0.5 {
+            lane.half_turn(w, h)
+        } else {
+            lane
+        }
+    }
+
+    /// The same lane after turning the field half way round.
+    pub fn half_turn(self, w: f32, h: f32) -> Lane {
+        Lane {
+            entry: [w - self.entry[0], h - self.entry[1]],
+            dir: [-self.dir[0], -self.dir[1]],
+            inward: [-self.inward[0], -self.inward[1]],
+        }
+    }
+
+    /// How far the lane runs before it leaves the field.
+    fn length(&self, w: f32, h: f32) -> f32 {
+        let reach = |from: f32, d: f32, size: f32| {
+            if d > 0.0 {
+                (size - from) / d
+            } else if d < 0.0 {
+                -from / d
+            } else {
+                f32::INFINITY
+            }
+        };
+        reach(self.entry[0], self.dir[0], w).min(reach(self.entry[1], self.dir[1], h))
+    }
+}
+
+/// An asteroid flow in progress.
+#[derive(Clone, Copy, Debug)]
+struct Flow {
+    lane: Lane,
+    /// Steps between one arrival and the next.
+    interval: u64,
+    /// The number of the next rock to arrive; rock `k` arrives at step
+    /// `k * interval`.
+    next: u64,
 }
 
 /// A rock that broke during a step, as it was just before breaking.
@@ -263,6 +355,7 @@ pub struct Flock {
     /// Rocks that broke during the last step.
     pub breaks: Vec<Break>,
 
+    flow: Option<Flow>,
     seed: u64,
     /// Drawn from in a fixed order, and only by the serial rock pass.
     rock_rng: Rng,
@@ -341,6 +434,7 @@ impl Flock {
             shots: Vec::new(),
             deaths: Vec::new(),
             breaks: Vec::new(),
+            flow: None,
             seed: cfg.seed,
             rock_rng: Rng::new(cfg.seed ^ 0x524F_434B_5F52_4E47),
             step_no: 0,
@@ -385,6 +479,9 @@ impl Flock {
             flock.cooldown[i] = rng.f32() * COOLDOWN;
         }
 
+        if cfg.flow {
+            flock.start_flow();
+        }
         for _ in 0..cfg.rocks {
             let (sin, cos) = (rng.f32() * TAU).sin_cos();
             let speed = 8.0 + rng.f32() * 16.0;
@@ -417,9 +514,79 @@ impl Flock {
                 rotation: rng.f32() * TAU,
                 spin: (rng.f32() - 0.5) * 0.4,
                 outline,
+                stream: false,
             });
         }
         flock
+    }
+
+    /// The lane of this battle's asteroid flow, if it has one.
+    pub fn lane(&self) -> Option<Lane> {
+        self.flow.map(|flow| flow.lane)
+    }
+
+    /// Pick the lane and put the rocks on it that would be there had the
+    /// flow been running all along, so a battle does not open on an empty
+    /// lane. Only the middle of the field is filled: the fleets form up at
+    /// the two ends, and a rock must not appear on top of them.
+    fn start_flow(&mut self) {
+        let (w, h) = (self.width, self.height);
+        let lane = Lane::pick(self.seed, w, h);
+        let length = lane.length(w, h);
+        let spacing = (length / FLOW_ROCKS).max(FLOW_SPACING);
+        let interval = ((spacing / FLOW_SPEED / DT) as u64).max(1);
+        self.flow = Some(Flow {
+            lane,
+            interval,
+            next: 0,
+        });
+        for back in 1..=(length / spacing) as u64 + 4 {
+            let mut o = self.stream_rock(&lane, 0u64.wrapping_sub(back));
+            let age = (back * interval) as f32 * DT;
+            o.x += o.vx * age;
+            o.y += o.vy * age;
+            let middle = o.x > w * 0.27 && o.x < w * 0.73;
+            if middle && o.y > -o.radius && o.y < h + o.radius {
+                self.rocks.push(o);
+            }
+        }
+    }
+
+    /// Rock number `k` of the stream, as it arrives: just off the field and
+    /// heading along the lane. A function of the seed and `k` alone, so the
+    /// stream is the same whatever else has happened in the battle.
+    fn stream_rock(&self, lane: &Lane, k: u64) -> Rock {
+        let mut rng =
+            Rng::new(self.seed ^ 0x5354_5245_414D ^ k.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        // Mostly too small to break; one in five is a big one.
+        let radius = if rng.f32() < 0.2 {
+            26.0 + 12.0 * rng.f32()
+        } else {
+            12.0 + 13.0 * rng.f32()
+        };
+        let speed = FLOW_SPEED - 6.0 + 12.0 * rng.f32();
+        let across = (rng.f32() * 2.0 - 1.0) * FLOW_HALF_WIDTH;
+        let [dx, dy] = lane.dir;
+        let (x, y) = (lane.entry[0] - dy * across, lane.entry[1] + dx * across);
+        // Back along the lane until the whole rock is off the field.
+        let depth = (x - lane.entry[0]) * lane.inward[0] + (y - lane.entry[1]) * lane.inward[1];
+        let slope = (dx * lane.inward[0] + dy * lane.inward[1]).max(0.2);
+        let back = ((depth + radius + 2.0) / slope).max(0.0) + 30.0 * rng.f32();
+        let mut outline = [0.0; 11];
+        for o in &mut outline {
+            *o = 0.78 + rng.f32() * 0.27;
+        }
+        Rock {
+            x: x - dx * back,
+            y: y - dy * back,
+            vx: dx * speed,
+            vy: dy * speed,
+            radius,
+            rotation: rng.f32() * 6.0,
+            spin: (rng.f32() - 0.5) * 0.8,
+            outline,
+            stream: true,
+        }
     }
 
     /// Living drones, for drawing.
@@ -605,11 +772,26 @@ impl Flock {
     /// rocks do depends on the seed and nothing else.
     fn move_rocks(&mut self) {
         let (w, h) = (self.width, self.height);
+        // The stream: arrivals are due by the step number alone. One that
+        // finds the field full is skipped, not put off.
+        if let Some(mut flow) = self.flow {
+            while flow.next * flow.interval <= self.step_no {
+                if self.rocks.len() < MAX_ROCKS {
+                    let o = self.stream_rock(&flow.lane, flow.next);
+                    self.rocks.push(o);
+                }
+                flow.next += 1;
+            }
+            self.flow = Some(flow);
+        }
         for o in &mut self.rocks {
             let m = o.radius + 12.0;
             o.x += o.vx * DT;
             o.y += o.vy * DT;
             o.rotation += o.spin * DT;
+            if o.stream {
+                continue;
+            }
             if o.x > w + m {
                 o.x = -m;
             } else if o.x < -m {
@@ -621,6 +803,17 @@ impl Flock {
                 o.y = h + m;
             }
         }
+
+        // A stream rock is gone once it is off the field and still heading
+        // away from it, wherever it has been knocked to.
+        self.rocks.retain(|o| {
+            let m = o.radius + 12.0;
+            let leaving = (o.x > w + m && o.vx > 0.0)
+                || (o.x < -m && o.vx < 0.0)
+                || (o.y > h + m && o.vy > 0.0)
+                || (o.y < -m && o.vy < 0.0);
+            !(o.stream && leaving)
+        });
 
         // Every pair, lower index first. `breaking[i]` holds the direction
         // rock `i` was hit from, for the rocks this step breaks.
@@ -710,6 +903,14 @@ impl Flock {
         if self.rocks.len() + pieces - 1 > MAX_ROCKS {
             return;
         }
+        // The pieces of a stream rock stay, as ordinary rocks. A flow stops
+        // making them once enough are about.
+        if self.flow.is_some() {
+            let loose = self.rocks.iter().filter(|o| !o.stream).count();
+            if loose + pieces - usize::from(!parent.stream) > FLOW_LOOSE_ROCKS {
+                return;
+            }
+        }
         self.breaks.push(Break {
             at: [parent.x, parent.y],
             radius: parent.radius,
@@ -745,6 +946,7 @@ impl Flock {
                 rotation: parent.rotation + k as f32 * 2.0,
                 spin: (rng.f32() - 0.5) * 1.2,
                 outline,
+                stream: false,
             };
             if k == 0 {
                 self.rocks[i] = piece;
@@ -1203,6 +1405,7 @@ mod tests {
             rotation: 0.0,
             spin: 0.0,
             outline: [1.0; 11],
+            stream: false,
         };
         let rocks = [rock];
         assert!(shot_blocked(&rocks, [0.0, 0.0], [100.0, 0.0]));
@@ -1221,6 +1424,7 @@ mod tests {
             rotation: 0.0,
             spin: 0.0,
             outline: [1.0; 11],
+            stream: false,
         }
     }
 
@@ -1358,6 +1562,199 @@ mod tests {
             let cfg = Config {
                 doctrine: [Doctrine::SWARM; 2],
                 rocks: 8,
+                ..small(seed)
+            };
+            if let Outcome::Win(team) = Flock::new(&cfg).run() {
+                wins[team as usize] += 1;
+            }
+        }
+        assert!(
+            (5..=19).contains(&wins[0]),
+            "left won {} of {battles}, right {}",
+            wins[0],
+            wins[1],
+        );
+    }
+
+    /// A flow and no drones, to watch the rocks alone.
+    fn flow_field(rocks: usize, seed: u64) -> Flock {
+        Flock::new(&Config {
+            size: [0; 2],
+            rocks,
+            flow: true,
+            ..small(seed)
+        })
+    }
+
+    /// One battle's lane may suit a side; a session's must not. A half turn
+    /// swaps the sides, so a lane and its half-turn image must be equally
+    /// likely: the edges a lane starts on balance in pairs.
+    #[test]
+    fn a_lane_and_its_half_turn_are_equally_likely() {
+        let (w, h) = (1700.0, 1000.0);
+        let lanes = 4000;
+        // Top, right, bottom, left.
+        let mut edge = [0i32; 4];
+        let mut drift = [0.0f32; 2];
+        for seed in 0..lanes {
+            let lane = Lane::pick(seed, w, h);
+            assert_eq!(lane, Lane::pick(seed, w, h));
+            let back = lane.half_turn(w, h).half_turn(w, h);
+            assert!((back.entry[0] - lane.entry[0]).abs() < 0.01 && back.dir == lane.dir);
+            let [x, y] = lane.entry;
+            let k = if y == 0.0 {
+                0
+            } else if x == w {
+                1
+            } else if y == h {
+                2
+            } else {
+                assert_eq!(
+                    x, 0.0,
+                    "seed {seed}: the lane starts off the edge, at {x}, {y}"
+                );
+                3
+            };
+            edge[k] += 1;
+            // It heads into the field and passes near the centre.
+            assert!(lane.dir[0] * lane.inward[0] + lane.dir[1] * lane.inward[1] > 0.2);
+            let off = (w / 2.0 - x) * lane.dir[1] - (h / 2.0 - y) * lane.dir[0];
+            assert!(off.abs() < 0.15 * w, "seed {seed}: {off} from the centre");
+            drift[0] += lane.dir[0];
+            drift[1] += lane.dir[1];
+        }
+        // About 1000 each; a fair split of 2000 is off by 100 once in 100,000.
+        assert!((edge[0] - edge[2]).abs() < 200, "top and bottom: {edge:?}");
+        assert!((edge[1] - edge[3]).abs() < 200, "right and left: {edge:?}");
+        assert!(edge.iter().all(|&n| n > 700), "{edge:?}");
+        // Nor does the stream run one way more than the other.
+        assert!(
+            drift[0].abs() < 150.0 && drift[1].abs() < 150.0,
+            "{drift:?}"
+        );
+    }
+
+    #[test]
+    fn a_flow_opens_with_rocks_in_the_middle_and_none_on_the_fleets() {
+        let mut opened = 0;
+        for seed in 0..40 {
+            let flock = flow_field(0, seed);
+            assert!(flock.lane().is_some());
+            for o in &flock.rocks {
+                assert!(o.stream);
+                assert!(o.x > 640.0 * 0.27 && o.x < 640.0 * 0.73, "seed {seed}");
+            }
+            opened += usize::from(flock.rocks.len() >= 2);
+        }
+        assert!(opened >= 30, "only {opened} of 40 flows opened with rocks");
+        assert!(rock_field(3, 1).lane().is_none());
+    }
+
+    #[test]
+    fn stream_rocks_cross_the_field_and_leave() {
+        for seed in 0..8 {
+            let mut flock = flow_field(0, seed);
+            let lane = flock.lane().unwrap();
+            let (mut most, mut seen_new) = (0, false);
+            for step in 0..7200 {
+                let before = flock.rocks.len();
+                flock.step();
+                seen_new |= flock.rocks.len() > before;
+                most = most.max(flock.rocks.len());
+                if step < 3600 {
+                    continue;
+                }
+                // Nothing wraps: a rock is never far behind where it came in.
+                for o in flock.rocks.iter().filter(|o| o.stream) {
+                    let along =
+                        (o.x - lane.entry[0]) * lane.dir[0] + (o.y - lane.entry[1]) * lane.dir[1];
+                    assert!(along > -400.0, "seed {seed}: a rock {along} along the lane");
+                }
+            }
+            assert!(seen_new, "seed {seed}: nothing arrived");
+            // Rocks arrive for two minutes; if none left there would be dozens.
+            let stream = flock.rocks.iter().filter(|o| o.stream).count();
+            assert!(
+                (3..=30).contains(&stream),
+                "seed {seed}: {stream} in the stream"
+            );
+            assert!(most <= MAX_ROCKS);
+            println!(
+                "seed {seed}: {} rocks, {stream} in the stream, most {most}",
+                flock.rocks.len()
+            );
+        }
+    }
+
+    /// The pieces of a broken stream rock stay as ordinary rocks, and the
+    /// flow keeps running however long the battle lasts.
+    #[test]
+    fn a_flow_keeps_running_among_its_own_pieces() {
+        let mut broke = 0;
+        for seed in 0..6 {
+            let mut flock = flow_field(5, seed);
+            let (mut breaks, mut late_arrivals) = (0, 0);
+            for step in 0..14_400 {
+                let before = flock.rocks.len();
+                flock.step();
+                breaks += flock.breaks.len();
+                let loose = flock.rocks.iter().filter(|o| !o.stream).count();
+                assert!(flock.rocks.len() <= MAX_ROCKS);
+                assert!(
+                    loose <= FLOW_LOOSE_ROCKS.max(5),
+                    "seed {seed}: {loose} loose"
+                );
+                if step > 10_800 && flock.breaks.is_empty() && flock.rocks.len() > before {
+                    late_arrivals += 1;
+                }
+            }
+            for o in &flock.rocks {
+                assert!(o.x.is_finite() && o.y.is_finite() && o.radius > 0.0);
+                assert!(o.vx.hypot(o.vy) <= ROCK_MAX_SPEED * 1.001);
+            }
+            assert!(late_arrivals > 5, "seed {seed}: the flow dried up");
+            broke += usize::from(breaks > 0);
+            let loose = flock.rocks.iter().filter(|o| !o.stream).count();
+            println!(
+                "seed {seed}: {breaks} breaks, {loose} loose of {}",
+                flock.rocks.len()
+            );
+        }
+        assert!(broke >= 4, "rocks broke in only {broke} of 6 flows");
+    }
+
+    #[test]
+    fn a_flow_replays_and_never_depends_on_the_thread_count() {
+        let cfg = Config {
+            size: [900, 700],
+            rocks: 3,
+            flow: true,
+            formation: [Formation::Wedge, Formation::Ring],
+            ..small(5)
+        };
+        let run = |threads: usize| {
+            let mut flock = Flock::new(&cfg);
+            flock.threads = threads;
+            for _ in 0..600 {
+                flock.step();
+            }
+            (flock.checksum(), flock.count, flock.rocks.len())
+        };
+        let single = run(1);
+        for threads in [1, 2, 5, 16] {
+            assert_eq!(run(threads), single, "{threads} threads");
+        }
+    }
+
+    #[test]
+    fn mirror_matches_in_a_flow_favour_neither_side() {
+        let battles = 24;
+        let mut wins = [0u32; 2];
+        for seed in 0..battles {
+            let cfg = Config {
+                doctrine: [Doctrine::SWARM; 2],
+                rocks: 3,
+                flow: true,
                 ..small(seed)
             };
             if let Outcome::Win(team) = Flock::new(&cfg).run() {

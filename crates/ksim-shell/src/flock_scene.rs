@@ -38,6 +38,40 @@ const SMALLEST_RANDOM_FLEET: f32 = 0.2;
 /// The largest fleet and the most rocks an untouched window plays with.
 const LAUNCH_FLEET: usize = 1500;
 const LAUNCH_ROCKS: usize = 12;
+/// The most drifting rocks an asteroid flow starts with, besides its stream.
+const FLOW_DRIFTERS: usize = 4;
+
+/// What lies between the fleets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Field {
+    /// Nothing at all.
+    Open,
+    /// Drifting rocks.
+    Rocks,
+    /// A stream of rocks crossing the field, and a few drifting ones.
+    Flow,
+}
+
+impl Field {
+    const ALL: [Field; 3] = [Field::Open, Field::Rocks, Field::Flow];
+
+    fn name(self) -> &'static str {
+        match self {
+            Field::Open => "Open",
+            Field::Rocks => "Rocks",
+            Field::Flow => "Asteroid flow",
+        }
+    }
+
+    /// The field a battle was given.
+    fn of(cfg: &Config) -> Field {
+        match (cfg.flow, cfg.rocks) {
+            (true, _) => Field::Flow,
+            (false, 0) => Field::Open,
+            (false, _) => Field::Rocks,
+        }
+    }
+}
 
 /// What the controls say. `None` in a picker means "Random": a fresh choice
 /// every battle.
@@ -48,9 +82,10 @@ struct Setup {
     /// Fleet size per side; the upper limit when `random_sizes` is on.
     size: [usize; 2],
     random_sizes: bool,
-    /// Number of rocks; the upper limit when `random_rocks` is on.
+    field: Option<Field>,
+    /// Drifting rocks at the start; the upper limit when the field is random.
+    /// An asteroid flow takes at most [`FLOW_DRIFTERS`] of them.
     rocks: usize,
-    random_rocks: bool,
     /// Put a doctrine change into the battle in progress when the settings
     /// close, instead of waiting for the next battle.
     apply_now: bool,
@@ -64,22 +99,22 @@ impl Setup {
             formation: [None; 2],
             size: [LAUNCH_FLEET; 2],
             random_sizes: true,
+            field: None,
             rocks: LAUNCH_ROCKS,
-            random_rocks: true,
             apply_now: false,
         }
     }
 
     /// One fixed battle at a given fleet size, for timing runs that have to
     /// be comparable from one day to the next.
-    fn reference(fleet: usize) -> Setup {
+    fn reference(fleet: usize, flow: bool) -> Setup {
         Setup {
             doctrine: [Some(Doctrine::SWARM), Some(Doctrine::PINCER)],
             formation: [Some(Formation::Wedge), Some(Formation::Squadrons)],
             size: [fleet; 2],
             random_sizes: false,
+            field: Some(if flow { Field::Flow } else { Field::Rocks }),
             rocks: 5,
-            random_rocks: false,
             apply_now: false,
         }
     }
@@ -105,17 +140,25 @@ impl Setup {
             (doctrine, formation, size)
         };
         let (a, b) = (side(0), side(1));
+        let kind = self
+            .field
+            .unwrap_or_else(|| Field::ALL[pick(6, Field::ALL.len())]);
+        let random = self.field.is_none();
+        let rocks = match kind {
+            Field::Open => 0,
+            Field::Rocks if random && self.rocks > 0 => 1 + pick(7, self.rocks),
+            Field::Rocks => self.rocks,
+            Field::Flow if random => pick(7, self.rocks.min(FLOW_DRIFTERS) + 1),
+            Field::Flow => self.rocks.min(FLOW_DRIFTERS),
+        };
         Config {
             width: field[0],
             height: field[1],
             size: [a.2, b.2],
             doctrine: [a.0, b.0],
             formation: [a.1, b.1],
-            rocks: if self.random_rocks {
-                pick(6, self.rocks + 1)
-            } else {
-                self.rocks
-            },
+            rocks,
+            flow: kind == Field::Flow,
             seed,
         }
     }
@@ -188,9 +231,9 @@ impl FlockScene {
     /// Everything is random unless `fleet` is given, which asks for the fixed
     /// reference battle at that size. `random` overrides that: the fleet is
     /// then the largest a side can be.
-    pub fn new(random: bool, fleet: Option<usize>) -> Self {
+    pub fn new(random: bool, fleet: Option<usize>, flow: bool) -> Self {
         let setup = match fleet {
-            Some(fleet) if !random => Setup::reference(fleet),
+            Some(fleet) if !random => Setup::reference(fleet, flow),
             Some(fleet) => Setup {
                 size: [fleet; 2],
                 ..Setup::launch()
@@ -417,9 +460,18 @@ impl Scene for FlockScene {
             "random sizes: each battle, 20% to 100% of the size above",
         );
         ui.horizontal(|ui| {
+            ui.label("field");
+            let used = Field::of(&self.cfg);
+            picker(
+                ui,
+                "field",
+                &mut self.setup.field,
+                &Field::ALL,
+                Field::name,
+                used,
+            );
             ui.label("rocks at the start");
             ui.add(egui::Slider::new(&mut self.setup.rocks, 0..=12));
-            ui.checkbox(&mut self.setup.random_rocks, "random, up to this many");
         });
         ui.separator();
         ui.checkbox(&mut self.setup.apply_now, "apply now");
@@ -430,7 +482,10 @@ impl Scene for FlockScene {
         ));
         ui.label(weak(&format!(
             "Rocks bounce off each other, and a hard hit breaks a big one into \
-             two or three pieces, up to {MAX_ROCKS} rocks on the field."
+             two or three pieces, up to {MAX_ROCKS} rocks on the field. A random field \
+             starts with up to the number above. An asteroid flow is a stream of rocks \
+             crossing the field and leaving, with at most {FLOW_DRIFTERS} drifting ones; \
+             what breaks off the stream stays."
         )));
         ui.separator();
         if ui.button("Reset stats").clicked() {
@@ -689,8 +744,8 @@ mod tests {
             formation: [Some(Formation::Wall), Some(Formation::Ring)],
             size: [400, 900],
             random_sizes: false,
+            field: Some(Field::Rocks),
             rocks: 6,
-            random_rocks: false,
             apply_now: false,
         }
     }
@@ -700,7 +755,7 @@ mod tests {
             doctrine: [None; 2],
             formation: [None; 2],
             random_sizes: true,
-            random_rocks: true,
+            field: None,
             ..fixed()
         }
     }
@@ -725,6 +780,7 @@ mod tests {
             assert!((80..=400).contains(&cfg.size[0]), "{:?}", cfg.size);
             assert!((180..=900).contains(&cfg.size[1]), "{:?}", cfg.size);
             assert!(cfg.rocks <= 6);
+            assert!(!cfg.flow || cfg.rocks <= FLOW_DRIFTERS);
         }
     }
 
@@ -746,6 +802,13 @@ mod tests {
                 "never {rocks} rocks"
             );
         }
+        for field in Field::ALL {
+            assert!(
+                battles.iter().any(|c| Field::of(c) == field),
+                "never {}",
+                field.name()
+            );
+        }
         // The two sides draw separately: they must not always match.
         assert!(battles.iter().any(|c| c.doctrine[0] != c.doctrine[1]));
         assert!(battles.iter().any(|c| c.formation[0] != c.formation[1]));
@@ -753,7 +816,7 @@ mod tests {
 
     #[test]
     fn the_result_is_fixed_once_the_battle_is_decided() {
-        let mut scene = FlockScene::new(false, Some(50));
+        let mut scene = FlockScene::new(false, Some(50), false);
         scene.setup.size = [40, 60];
         scene.setup.rocks = 0;
         scene.begin();
@@ -782,7 +845,7 @@ mod tests {
             fps: 60.0,
             step_ms: 0.5,
         };
-        let mut scene = FlockScene::new(false, Some(50));
+        let mut scene = FlockScene::new(false, Some(50), false);
         scene.setup.rocks = 0;
         scene.begin();
         let before = scene.battle_lines(&hud);
@@ -803,23 +866,23 @@ mod tests {
 
     #[test]
     fn an_untouched_window_plays_everything_random() {
-        let setup = FlockScene::new(false, None).setup;
+        let setup = FlockScene::new(false, None, false).setup;
         assert_eq!(setup, Setup::launch());
         assert_eq!((setup.doctrine, setup.formation), ([None; 2], [None; 2]));
         assert_eq!((setup.size, setup.rocks), ([1500; 2], 12));
-        assert!(setup.random_sizes && setup.random_rocks && !setup.apply_now);
+        assert!(setup.random_sizes && setup.field.is_none() && !setup.apply_now);
         // A fleet size alone asks for the fixed battle used for timing.
         assert_eq!(
-            FlockScene::new(false, Some(300)).setup,
-            Setup::reference(300)
+            FlockScene::new(false, Some(300), false).setup,
+            Setup::reference(300, false)
         );
-        let both = FlockScene::new(true, Some(300)).setup;
+        let both = FlockScene::new(true, Some(300), false).setup;
         assert!(both.random_sizes && both.size == [300; 2]);
     }
 
     #[test]
     fn a_doctrine_change_waits_for_the_next_battle_unless_applied_now() {
-        let mut scene = FlockScene::new(false, Some(60));
+        let mut scene = FlockScene::new(false, Some(60), false);
         scene.begin();
         for _ in 0..30 {
             scene.step();
@@ -846,7 +909,7 @@ mod tests {
 
     #[test]
     fn applying_now_leaves_a_random_doctrine_as_the_seed_chose_it() {
-        let mut scene = FlockScene::new(false, None);
+        let mut scene = FlockScene::new(false, None, false);
         scene.begin();
         let chosen = scene.flock.doctrine;
         scene.setup.apply_now = true;

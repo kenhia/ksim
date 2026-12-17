@@ -11,3 +11,6 @@ repository = "https://github.com/kenhia/ksim"
 [profile.dev]
 # A simulation is unwatchable unoptimised; keep debug info, turn on the optimiser.
 opt-level = 2
+# Incremental builds are off: on Windows the incremental cache was repeatedly
+# left half-written ("Access is denied"), which then failed the link.
+incremental = false
