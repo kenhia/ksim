@@ -90,6 +90,10 @@ are first guesses at the constants and are easy to change.
   0.68 to 0.74 ms; 6,000 a side 1.90 to 1.98 ms.
 - The window on cleo: a frame at 20 s of `--fleet 1500` shows the five
   starting rocks become six, 100 fps.
+- komarchy: `just check` green, 44 tests. The same checksums as cleo for all
+  three reference battles, and for a 12-rock battle at 6,000 a side
+  (`345150592d7d0265`, 2.17 ms a step). The window at 20 s of `--fleet 1500`:
+  five rocks had become 18 on its taller field, 60 fps, 1.08 ms a step.
 
 ## Found along the way
 
@@ -100,6 +104,15 @@ are first guesses at the constants and are easy to change.
   it. The test now allows what a rock can cause and no more. Whether drones
   should hold the edge against a rock is a behaviour choice, not a repair, so
   nothing was changed.
+
+- **The cleo build cache breaks itself, and now there is a lead.** The gate
+  failed once this sprint with the same link error sprint 004 met (`LNK1120`),
+  minutes after passing on the same code. Each time, rustc had just reported
+  "Access is denied" finalising its incremental directory under `target`.
+  Something on cleo holds those files open. Clearing the three crates' build
+  output fixes it each time. Two lasting fixes are possible and they are
+  Ken's choice: turn incremental builds off in this repo, or find and exclude
+  whatever is holding the files. komarchy does not show it.
 
 ## Repaired in passing
 
