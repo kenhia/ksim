@@ -2,13 +2,14 @@
 //!
 //! ```text
 //! ksim-run battle [--seed N] [--per-side N] [--na N] [--nb N] [--a NAME] [--b NAME]
-//!                 [--fa NAME] [--fb NAME] [--rocks N] [--flow 1] [--size WxH]
+//!                 [--fa NAME] [--fb NAME] [--rocks N] [--flow 1] [--barriers NAME]
+//!                 [--size WxH]
 //! ksim-run matrix [--seeds N] [--per-side N] [--rocks N] [--size WxH]
 //! ksim-run underdog [--seeds N] [--small N] [--a NAME] [--b NAME]
 //! ksim-run bench  [--steps N] [--threads N]
 //! ```
 
-use ksim_flock::{Config, Doctrine, Flock, Formation, Outcome, DT};
+use ksim_flock::{Config, Doctrine, Flock, Formation, Layout, Outcome, DT};
 use std::collections::HashMap;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,6 +21,7 @@ usage: ksim-run <battle|matrix|bench> [options]
 
   battle   play one battle and print the result
            --seed N  --per-side N  --rocks N  --flow 1  --size WxH
+           --barriers NAME       bars instead of rocks
            --na N --nb N         fleet size for the left and right side
            --a NAME --b NAME     doctrine for the left and right side
            --fa NAME --fb NAME   formation for the left and right side
@@ -32,7 +34,8 @@ usage: ksim-run <battle|matrix|bench> [options]
            --steps N  --threads N (default: every core)
 
 doctrines:  Swarm Phalanx Pincer Skirmish
-formations: Block Wall Wedge Column Wings Squadrons Scatter Ring Core";
+formations: Block Wall Wedge Column Wings Squadrons Scatter Ring Core
+barriers:   Bar Two-bars Pinwheel";
 
 type Options = HashMap<String, String>;
 
@@ -81,6 +84,10 @@ fn base_config(options: &Options) -> Result<Config, String> {
             cfg.doctrine[slot] =
                 Doctrine::from_name(name).ok_or_else(|| format!("unknown doctrine `{name}`"))?;
         }
+    }
+    if let Some(name) = options.get("barriers") {
+        cfg.barriers =
+            Some(Layout::from_name(name).ok_or_else(|| format!("unknown barriers `{name}`"))?);
     }
     for (key, slot) in [("fa", 0), ("fb", 1)] {
         if let Some(name) = options.get(key) {
@@ -142,7 +149,11 @@ fn battle(options: &Options) -> Result<(), String> {
         cfg.width,
         cfg.height,
         cfg.rocks,
-        if cfg.flow { " and a flow" } else { "" },
+        match cfg.barriers {
+            Some(layout) => format!(", barriers: {}", layout.name()),
+            None if cfg.flow => " and a flow".to_string(),
+            None => String::new(),
+        },
         flock.rocks.len(),
         cfg.seed
     );

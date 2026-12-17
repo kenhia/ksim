@@ -4,8 +4,8 @@ use crate::darts::Dart;
 use crate::scene::{Hud, Scene, View};
 use eframe::egui::{self, Color32};
 use ksim_flock::{
-    hash01, Break, Config, Death, Doctrine, Flock, Formation, Outcome, Shot, Tally, DT, MAX_ROCKS,
-    TIME_LIMIT,
+    hash01, Break, Config, Death, Doctrine, Flock, Formation, Layout, Outcome, Shot, Tally, DT,
+    MAX_ROCKS, TIME_LIMIT,
 };
 use std::f32::consts::TAU;
 
@@ -20,6 +20,8 @@ const TRACER: [Color32; 2] = [
 const TEAM_NAME: [&str; 2] = ["Amber", "Cyan"];
 const ROCK_FILL: Color32 = Color32::from_rgb(22, 28, 40);
 const ROCK_EDGE: Color32 = Color32::from_rgb(59, 72, 96);
+const BAR_FILL: Color32 = Color32::from_rgb(30, 40, 58);
+const BAR_EDGE: Color32 = Color32::from_rgb(84, 100, 130);
 const PANEL: Color32 = Color32::from_rgba_premultiplied(7, 10, 16, 215);
 const GREY: Color32 = Color32::from_rgb(154, 166, 184);
 
@@ -50,21 +52,27 @@ enum Field {
     Rocks,
     /// A stream of rocks crossing the field, and a few drifting ones.
     Flow,
+    /// Bars that stand still, and no rocks.
+    Barriers,
 }
 
 impl Field {
-    const ALL: [Field; 3] = [Field::Open, Field::Rocks, Field::Flow];
+    const ALL: [Field; 4] = [Field::Open, Field::Rocks, Field::Flow, Field::Barriers];
 
     fn name(self) -> &'static str {
         match self {
             Field::Open => "Open",
             Field::Rocks => "Rocks",
             Field::Flow => "Asteroid flow",
+            Field::Barriers => "Barriers",
         }
     }
 
     /// The field a battle was given.
     fn of(cfg: &Config) -> Field {
+        if cfg.barriers.is_some() {
+            return Field::Barriers;
+        }
         match (cfg.flow, cfg.rocks) {
             (true, _) => Field::Flow,
             (false, 0) => Field::Open,
@@ -86,6 +94,8 @@ struct Setup {
     /// Drifting rocks at the start; the upper limit when the field is random.
     /// An asteroid flow takes at most [`FLOW_DRIFTERS`] of them.
     rocks: usize,
+    /// Which barriers, when the field has them.
+    layout: Option<Layout>,
     /// Put a doctrine change into the battle in progress when the settings
     /// close, instead of waiting for the next battle.
     apply_now: bool,
@@ -101,20 +111,26 @@ impl Setup {
             random_sizes: true,
             field: None,
             rocks: LAUNCH_ROCKS,
+            layout: None,
             apply_now: false,
         }
     }
 
     /// One fixed battle at a given fleet size, for timing runs that have to
     /// be comparable from one day to the next.
-    fn reference(fleet: usize, flow: bool) -> Setup {
+    fn reference(fleet: usize, flow: bool, barriers: Option<Layout>) -> Setup {
         Setup {
             doctrine: [Some(Doctrine::SWARM), Some(Doctrine::PINCER)],
             formation: [Some(Formation::Wedge), Some(Formation::Squadrons)],
             size: [fleet; 2],
             random_sizes: false,
-            field: Some(if flow { Field::Flow } else { Field::Rocks }),
+            field: Some(match (barriers, flow) {
+                (Some(_), _) => Field::Barriers,
+                (None, true) => Field::Flow,
+                (None, false) => Field::Rocks,
+            }),
             rocks: 5,
+            layout: barriers,
             apply_now: false,
         }
     }
@@ -145,7 +161,7 @@ impl Setup {
             .unwrap_or_else(|| Field::ALL[pick(6, Field::ALL.len())]);
         let random = self.field.is_none();
         let rocks = match kind {
-            Field::Open => 0,
+            Field::Open | Field::Barriers => 0,
             Field::Rocks if random && self.rocks > 0 => 1 + pick(7, self.rocks),
             Field::Rocks => self.rocks,
             Field::Flow if random => pick(7, self.rocks.min(FLOW_DRIFTERS) + 1),
@@ -159,6 +175,10 @@ impl Setup {
             formation: [a.1, b.1],
             rocks,
             flow: kind == Field::Flow,
+            barriers: (kind == Field::Barriers).then(|| {
+                self.layout
+                    .unwrap_or_else(|| Layout::ALL[pick(8, Layout::ALL.len())])
+            }),
             seed,
         }
     }
@@ -231,9 +251,9 @@ impl FlockScene {
     /// Everything is random unless `fleet` is given, which asks for the fixed
     /// reference battle at that size. `random` overrides that: the fleet is
     /// then the largest a side can be.
-    pub fn new(random: bool, fleet: Option<usize>, flow: bool) -> Self {
+    pub fn new(random: bool, fleet: Option<usize>, flow: bool, barriers: Option<Layout>) -> Self {
         let setup = match fleet {
-            Some(fleet) if !random => Setup::reference(fleet, flow),
+            Some(fleet) if !random => Setup::reference(fleet, flow, barriers),
             Some(fleet) => Setup {
                 size: [fleet; 2],
                 ..Setup::launch()
@@ -473,6 +493,21 @@ impl Scene for FlockScene {
             ui.label("rocks at the start");
             ui.add(egui::Slider::new(&mut self.setup.rocks, 0..=12));
         });
+        ui.horizontal(|ui| {
+            let barred = matches!(self.setup.field, None | Some(Field::Barriers));
+            ui.add_enabled_ui(barred, |ui| {
+                ui.label("barriers");
+                let used = self.cfg.barriers.unwrap_or(Layout::Bar);
+                picker(
+                    ui,
+                    "layout",
+                    &mut self.setup.layout,
+                    &Layout::ALL,
+                    Layout::name,
+                    used,
+                );
+            });
+        });
         ui.separator();
         ui.checkbox(&mut self.setup.apply_now, "apply now");
         ui.label(weak(
@@ -485,7 +520,8 @@ impl Scene for FlockScene {
              two or three pieces, up to {MAX_ROCKS} rocks on the field. A random field \
              starts with up to the number above. An asteroid flow is a stream of rocks \
              crossing the field and leaving, with at most {FLOW_DRIFTERS} drifting ones; \
-             what breaks off the stream stays."
+             what breaks off the stream stays. Barriers are bars that stand still, block \
+             shots and have no rocks with them."
         )));
         ui.separator();
         if ui.button("Reset stats").clicked() {
@@ -589,6 +625,17 @@ impl Scene for FlockScene {
     }
 
     fn underlay(&self, painter: &egui::Painter, view: &View) {
+        // Bars look built: a flat fill and straight edges.
+        for bar in &self.flock.bars {
+            let rect = egui::Rect::from_two_pos(view.to_screen(bar.min), view.to_screen(bar.max));
+            painter.rect_filled(rect, 0.0, BAR_FILL);
+            painter.rect_stroke(
+                rect,
+                0.0,
+                egui::Stroke::new(1.5, BAR_EDGE),
+                egui::StrokeKind::Inside,
+            );
+        }
         for rock in &self.flock.rocks {
             // A fan from the centre: right for any outline that is star-shaped.
             let centre = view.to_screen([rock.x, rock.y]);
@@ -746,6 +793,7 @@ mod tests {
             random_sizes: false,
             field: Some(Field::Rocks),
             rocks: 6,
+            layout: None,
             apply_now: false,
         }
     }
@@ -815,8 +863,35 @@ mod tests {
     }
 
     #[test]
+    fn barriers_come_alone_and_in_the_layout_asked_for() {
+        let random = all_random();
+        let battles: Vec<Config> = (0..300).map(|seed| random.resolve(seed, FIELD)).collect();
+        for layout in Layout::ALL {
+            assert!(battles.iter().any(|c| c.barriers == Some(layout)));
+        }
+        for cfg in battles.iter().filter(|c| c.barriers.is_some()) {
+            assert!(cfg.rocks == 0 && !cfg.flow);
+        }
+        let asked = Setup {
+            field: Some(Field::Barriers),
+            layout: Some(Layout::Pinwheel),
+            ..fixed()
+        };
+        for seed in 0..20 {
+            assert_eq!(asked.resolve(seed, FIELD).barriers, Some(Layout::Pinwheel));
+        }
+        assert_eq!(fixed().resolve(1, FIELD).barriers, None);
+        assert_eq!(
+            Setup::reference(300, true, Some(Layout::Bar))
+                .resolve(1, FIELD)
+                .barriers,
+            Some(Layout::Bar)
+        );
+    }
+
+    #[test]
     fn the_result_is_fixed_once_the_battle_is_decided() {
-        let mut scene = FlockScene::new(false, Some(50), false);
+        let mut scene = FlockScene::new(false, Some(50), false, None);
         scene.setup.size = [40, 60];
         scene.setup.rocks = 0;
         scene.begin();
@@ -845,7 +920,7 @@ mod tests {
             fps: 60.0,
             step_ms: 0.5,
         };
-        let mut scene = FlockScene::new(false, Some(50), false);
+        let mut scene = FlockScene::new(false, Some(50), false, None);
         scene.setup.rocks = 0;
         scene.begin();
         let before = scene.battle_lines(&hud);
@@ -866,23 +941,23 @@ mod tests {
 
     #[test]
     fn an_untouched_window_plays_everything_random() {
-        let setup = FlockScene::new(false, None, false).setup;
+        let setup = FlockScene::new(false, None, false, None).setup;
         assert_eq!(setup, Setup::launch());
         assert_eq!((setup.doctrine, setup.formation), ([None; 2], [None; 2]));
         assert_eq!((setup.size, setup.rocks), ([1500; 2], 12));
         assert!(setup.random_sizes && setup.field.is_none() && !setup.apply_now);
         // A fleet size alone asks for the fixed battle used for timing.
         assert_eq!(
-            FlockScene::new(false, Some(300), false).setup,
-            Setup::reference(300, false)
+            FlockScene::new(false, Some(300), false, None).setup,
+            Setup::reference(300, false, None)
         );
-        let both = FlockScene::new(true, Some(300), false).setup;
+        let both = FlockScene::new(true, Some(300), false, None).setup;
         assert!(both.random_sizes && both.size == [300; 2]);
     }
 
     #[test]
     fn a_doctrine_change_waits_for_the_next_battle_unless_applied_now() {
-        let mut scene = FlockScene::new(false, Some(60), false);
+        let mut scene = FlockScene::new(false, Some(60), false, None);
         scene.begin();
         for _ in 0..30 {
             scene.step();
@@ -909,7 +984,7 @@ mod tests {
 
     #[test]
     fn applying_now_leaves_a_random_doctrine_as_the_seed_chose_it() {
-        let mut scene = FlockScene::new(false, None, false);
+        let mut scene = FlockScene::new(false, None, false, None);
         scene.begin();
         let chosen = scene.flock.doctrine;
         scene.setup.apply_now = true;
