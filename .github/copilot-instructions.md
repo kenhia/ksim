@@ -93,7 +93,8 @@ every core.
   and `--no-stats` and `--no-graph` stand in for the S and G keys.
 - `ksim --fleet N` plays one fixed battle at that size. Use it for timing, so
   figures stay comparable between sprints. `--flow` puts that battle in an
-  asteroid flow; `--barriers pinwheel` (or `bar`, `two-bars`) among barriers.
+  asteroid flow; `--barriers pinwheel` (or `bar`, `two-bars`) among barriers;
+  `--rocks N` sets its drifting rocks. The three combine.
 - The dev profile is optimised (`opt-level = 2`) because an unoptimised
   simulation is unwatchable.
 
@@ -145,7 +146,11 @@ every core.
   fair to both sides, so do not drop it.
 - **Barriers are bars along the axes that never move** (`barrier.rs`). Every
   layout is its own image under a half turn, which is what keeps it fair;
-  there is a test. A field with barriers has no rocks and no flow. Drones
+  there is a test. Barriers may share a field with rocks and a flow, and the
+  two ignore each other: a rock drifts straight through a bar. Drones answer
+  to both, and bars push drones out after rocks do, so a drone pressed
+  between them ends up outside the bar (briefly inside the rock). In the
+  window the rocks and the barriers are separate pickers. Drones
   have no pathfinding: they turn along a wall and go round its end, so a
   layout with dead ends (a maze, a room) will trap them.
 - **Incremental builds are off** (`Cargo.toml`). On cleo the incremental

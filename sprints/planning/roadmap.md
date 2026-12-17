@@ -8,15 +8,12 @@
 - Nothing in flight. Sprints 001 (native port), 002 (varied battles, unequal
   fleets, session stats), 003 (multithreaded step), 004 (settings flyout, the
   field fills the window), 005 (rocks bounce and break up), 006 (asteroid
-  flow) and 007 (static barriers) are done; see `sprints/`.
+  flow), 007 (static barriers) and 008 (mixed fields) are done; see `sprints/`.
 
 ## Next
 
 - Decide the project's single home machine and deploy with `knarr` (after
   Ken's Christmas 2026 trip; until then there are two working clones).
-- Mixed fields: barriers together with rocks or an asteroid flow, and a
-  Random default that produces the mixes (korg 5506). Both affect drones;
-  rocks and barriers ignore each other.
 - Pathfinding, then mazes and a room with doors (korg 5507).
 - Moving barriers: doors that open and close (korg 5508).
 - Drawing is now the limit at large fleets, not the step: tracers and

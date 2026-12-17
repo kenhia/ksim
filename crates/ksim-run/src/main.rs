@@ -21,7 +21,7 @@ usage: ksim-run <battle|matrix|bench> [options]
 
   battle   play one battle and print the result
            --seed N  --per-side N  --rocks N  --flow 1  --size WxH
-           --barriers NAME       bars instead of rocks
+           --barriers NAME       bars, with or without rocks and a flow
            --na N --nb N         fleet size for the left and right side
            --a NAME --b NAME     doctrine for the left and right side
            --fa NAME --fb NAME   formation for the left and right side
@@ -149,10 +149,11 @@ fn battle(options: &Options) -> Result<(), String> {
         cfg.width,
         cfg.height,
         cfg.rocks,
-        match cfg.barriers {
-            Some(layout) => format!(", barriers: {}", layout.name()),
-            None if cfg.flow => " and a flow".to_string(),
-            None => String::new(),
+        match (cfg.barriers, cfg.flow) {
+            (Some(layout), true) => format!(" and a flow, barriers: {}", layout.name()),
+            (Some(layout), false) => format!(", barriers: {}", layout.name()),
+            (None, true) => " and a flow".to_string(),
+            (None, false) => String::new(),
         },
         flock.rocks.len(),
         cfg.seed
