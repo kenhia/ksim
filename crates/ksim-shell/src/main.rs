@@ -4,7 +4,7 @@
 //! [`scene::Scene`] supplies everything specific to one simulation.
 //!
 //! ```text
-//! ksim [--fleet N] [--flow] [--barriers NAME] [--speed 1|2|4|8] [--settings] [--wait] [--no-stats] [--no-graph]
+//! ksim [--fleet N] [--rocks N] [--flow] [--barriers NAME] [--speed 1|2|4|8] [--settings] [--wait] [--no-stats] [--no-graph]
 //!      [--exit-after SECONDS] [--screenshot FILE.png [--at SECONDS]]
 //! ```
 //!
@@ -56,6 +56,8 @@ struct Options {
     fleet: Option<usize>,
     /// Everything random even with `--fleet`. Kept from when it was not the default.
     random: bool,
+    /// With `--fleet`, the drifting rocks of the fixed battle, in place of five.
+    rocks: Option<usize>,
     /// With `--fleet`, play the fixed battle in an asteroid flow.
     flow: bool,
     /// With `--fleet`, play the fixed battle among these barriers.
@@ -99,6 +101,13 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--at" => options.screenshot_at = seconds(value()?)?,
             "--random" => options.random = true,
             "--flow" => options.flow = true,
+            "--rocks" => {
+                let v = value()?;
+                let rocks = v
+                    .parse()
+                    .map_err(|_| format!("`--rocks {v}` is not a number"))?;
+                options.rocks = Some(rocks);
+            }
             "--barriers" => {
                 let v = value()?;
                 let layout = ksim_flock::Layout::from_name(v)
@@ -464,7 +473,7 @@ fn main() -> ExitCode {
     let options = match parse_options(&args) {
         Ok(options) => options,
         Err(message) => {
-            eprintln!("error: {message}\nusage: ksim [--fleet N] [--flow] [--barriers NAME] [--speed N] [--settings] [--no-stats] [--no-graph] [--exit-after SECONDS] [--screenshot FILE.png [--at SECONDS]]");
+            eprintln!("error: {message}\nusage: ksim [--fleet N] [--rocks N] [--flow] [--barriers NAME] [--speed N] [--settings] [--no-stats] [--no-graph] [--exit-after SECONDS] [--screenshot FILE.png [--at SECONDS]]");
             return ExitCode::FAILURE;
         }
     };
@@ -474,8 +483,12 @@ fn main() -> ExitCode {
             .with_inner_size([1280.0, 800.0]),
         ..Default::default()
     };
-    let (random, fleet, flow) = (options.random, options.fleet, options.flow);
-    let barriers = options.barriers;
+    let (random, fleet) = (options.random, options.fleet);
+    let field = flock_scene::Reference {
+        rocks: options.rocks.unwrap_or(5),
+        flow: options.flow,
+        barriers: options.barriers,
+    };
     let result = eframe::run_native(
         "ksim",
         native,
@@ -492,7 +505,7 @@ fn main() -> ExitCode {
             darts::install(render_state);
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
             Ok(Box::new(Shell::new(
-                Box::new(flock_scene::FlockScene::new(random, fleet, flow, barriers)),
+                Box::new(flock_scene::FlockScene::new(random, fleet, field)),
                 options,
             )))
         }),

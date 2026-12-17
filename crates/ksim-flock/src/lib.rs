@@ -161,8 +161,9 @@ pub struct Config {
     pub rocks: usize,
     /// An asteroid flow: a stream of rocks crossing the field along one lane.
     pub flow: bool,
-    /// Bars in a fixed layout. A field with barriers has no rocks and no
-    /// flow: `rocks` and `flow` are ignored.
+    /// Bars in a fixed layout. They may share a field with rocks and a flow:
+    /// drones answer to both, and rocks pass through bars as if they were not
+    /// there.
     pub barriers: Option<Layout>,
     pub seed: u64,
 }
@@ -493,11 +494,10 @@ impl Flock {
             flock.cooldown[i] = rng.f32() * COOLDOWN;
         }
 
-        let barred = cfg.barriers.is_some();
-        if cfg.flow && !barred {
+        if cfg.flow {
             flock.start_flow();
         }
-        for _ in 0..if barred { 0 } else { cfg.rocks } {
+        for _ in 0..cfg.rocks {
             let (sin, cos) = (rng.f32() * TAU).sin_cos();
             let speed = 8.0 + rng.f32() * 16.0;
             let mut outline = [0.0; 11];
@@ -1243,7 +1243,10 @@ impl Flock {
                 }
             }
             // Bars are solid too. Where two meet in a corner, leaving one can
-            // mean entering the other, hence again two passes.
+            // mean entering the other, hence again two passes. Bars come
+            // after rocks on purpose: a rock drifting through a bar can press
+            // a drone against it, and then the bar wins. The drone may be
+            // inside the rock for a moment, never inside the bar.
             for _ in 0..2 {
                 for b in &self.bars {
                     if b.holds([nx, ny], 0.0) {
@@ -1839,15 +1842,128 @@ mod tests {
     }
 
     #[test]
-    fn a_field_with_barriers_has_no_rocks() {
+    fn barriers_rocks_and_a_flow_can_share_a_field() {
         let flock = Flock::new(&Config {
             rocks: 6,
             flow: true,
             ..barred(Layout::Pinwheel, 1)
         });
         assert_eq!(flock.bars.len(), 4);
-        assert!(flock.rocks.is_empty() && flock.lane().is_none());
+        assert!(flock.rocks.len() >= 6 && flock.lane().is_some());
         assert!(Flock::new(&small(1)).bars.is_empty());
+    }
+
+    /// Rocks and bars ignore each other: with no drones about, the rocks go
+    /// exactly where they would have gone on a field without the bars.
+    #[test]
+    fn rocks_pass_through_bars_untouched() {
+        for layout in Layout::ALL {
+            let cfg = Config {
+                size: [0; 2],
+                rocks: 8,
+                flow: true,
+                ..small(3)
+            };
+            let mut plain = Flock::new(&cfg);
+            let mut barred = Flock::new(&Config {
+                barriers: Some(layout),
+                ..cfg
+            });
+            let mut crossed = false;
+            for _ in 0..1800 {
+                plain.step();
+                barred.step();
+                crossed |= barred
+                    .rocks
+                    .iter()
+                    .any(|o| barred.bars.iter().any(|b| b.holds([o.x, o.y], 0.0)));
+            }
+            assert_eq!(plain.rocks, barred.rocks, "{layout:?}");
+            assert!(crossed, "{layout:?}: no rock ever crossed a bar");
+        }
+    }
+
+    /// A rock drifting through a bar presses drones against it. The bar wins:
+    /// a drone may be inside the rock for a moment, never inside the bar.
+    #[test]
+    fn a_rock_never_pushes_a_drone_into_a_bar() {
+        for vx in [30.0, -30.0] {
+            let mut flock = Flock::new(&Config {
+                formation: [Formation::Core, Formation::Core],
+                ..barred(Layout::Bar, 2)
+            });
+            let mut o = rock(if vx > 0.0 { 200.0 } else { 440.0 }, vx, 60.0);
+            o.y = 240.0;
+            flock.rocks = vec![o];
+            for step in 0..480 {
+                flock.step();
+                for d in flock.drones() {
+                    let inside = flock.bars.iter().any(|b| b.holds([d.x, d.y], -0.01));
+                    assert!(!inside, "step {step}: drone in a bar at {}, {}", d.x, d.y);
+                }
+            }
+            // The rock really did go through the bar, which stands at 320.
+            assert!((flock.rocks[0].x - 320.0) * vx > 0.0);
+        }
+    }
+
+    #[test]
+    fn mixed_fields_keep_drones_out_of_bars_and_are_fought_out() {
+        for (layout, rocks, flow) in [
+            (Layout::Bar, 6, false),
+            (Layout::TwoBars, 3, true),
+            (Layout::Pinwheel, 8, false),
+            (Layout::Pinwheel, 2, true),
+        ] {
+            for seed in 1..4 {
+                let cfg = Config {
+                    rocks,
+                    flow,
+                    formation: [Formation::Wedge, Formation::Scatter],
+                    ..barred(layout, seed)
+                };
+                let run = |threads: usize| {
+                    let mut flock = Flock::new(&cfg);
+                    flock.threads = threads;
+                    while !flock.finished() {
+                        flock.step();
+                        for d in flock.drones() {
+                            assert!(d.x.is_finite() && d.y.is_finite());
+                            let inside = flock.bars.iter().any(|b| b.holds([d.x, d.y], -0.01));
+                            assert!(!inside, "{layout:?} seed {seed}: drone in a bar");
+                        }
+                    }
+                    assert!(flock.time < TIME_LIMIT, "{layout:?} seed {seed}: undecided");
+                    (flock.checksum(), flock.count)
+                };
+                assert_eq!(run(1), run(5), "{layout:?} seed {seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn mirror_matches_on_mixed_fields_favour_neither_side() {
+        for (layout, rocks, flow) in [(Layout::Pinwheel, 8, false), (Layout::TwoBars, 3, true)] {
+            let battles = 24;
+            let mut wins = [0u32; 2];
+            for seed in 0..battles {
+                let cfg = Config {
+                    doctrine: [Doctrine::SWARM; 2],
+                    rocks,
+                    flow,
+                    ..barred(layout, seed)
+                };
+                if let Outcome::Win(team) = Flock::new(&cfg).run() {
+                    wins[team as usize] += 1;
+                }
+            }
+            assert!(
+                (5..=19).contains(&wins[0]),
+                "{layout:?}: left won {} of {battles}, right {}",
+                wins[0],
+                wins[1],
+            );
+        }
     }
 
     #[test]
