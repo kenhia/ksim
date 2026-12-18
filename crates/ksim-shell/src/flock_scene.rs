@@ -1113,10 +1113,13 @@ mod tests {
                     room >= ROOM_PER_DRONE * 0.999,
                     "{fleet} on {canvas:?}: {room}"
                 );
-                assert!(
-                    room <= ROOM_PER_DRONE * 1.3,
-                    "{fleet} on {canvas:?}: {room}"
-                );
+                // A field that grew has just the room it needs and no more.
+                if cfg.width > canvas[0] {
+                    assert!(
+                        room <= ROOM_PER_DRONE * 1.001,
+                        "{fleet} on {canvas:?}: {room}"
+                    );
+                }
                 let shape = (cfg.width / cfg.height) / (canvas[0] / canvas[1]);
                 assert!((shape - 1.0).abs() < 1e-4, "{fleet} on {canvas:?}");
                 assert!(
