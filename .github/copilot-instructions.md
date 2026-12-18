@@ -90,7 +90,9 @@ every core.
   and saves a frame, which is how to check it over ssh (on komarchy set
   `XDG_RUNTIME_DIR` and `WAYLAND_DISPLAY` first). Unattended runs skip the
   ten second wait; `--settings` and `--wait` put the flyout and the wait back,
-  and `--no-stats` and `--no-graph` stand in for the S and G keys.
+  and `--no-stats` and `--no-graph` stand in for the S and G keys. Its report
+  ends with where a frame's time went: stepping, building the picture, and
+  drawing and waiting.
 - `ksim --fleet N` plays one fixed battle at that size. Use it for timing, so
   figures stay comparable between sprints. `--flow` puts that battle in an
   asteroid flow; `--barriers pinwheel` (or `bar`, `two-bars`) among barriers;

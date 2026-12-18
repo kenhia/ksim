@@ -31,7 +31,7 @@ const BOOM_LIFE: f32 = 0.35;
 /// How long the dust from a breaking rock shows, in seconds.
 const DUST_LIFE: f32 = 0.6;
 /// Seconds the result is shown before the next battle starts.
-const RESTART_DELAY: f32 = 6.0;
+const RESTART_DELAY: f32 = 12.0;
 /// Steps between samples of the strength graph.
 const HISTORY_EVERY: u64 = 8;
 const MAX_TRACERS: usize = 8000;
