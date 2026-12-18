@@ -342,6 +342,8 @@ struct Frame {
     cy: [f32; 2],
     /// True for a fleet reduced so far that it no longer retreats.
     last_stand: [bool; 2],
+    /// One living drone of each fleet, the one nearest the other fleet's centre.
+    beacon: [Option<[f32; 2]>; 2],
 }
 
 #[derive(Clone, Debug)]
@@ -731,7 +733,28 @@ impl Flock {
 
         // Every drone decides from the same picture of the world. Deciding
         // only reads, so it can be shared out across threads.
-        let frame = Frame { cx, cy, last_stand };
+        // Among barriers a fleet mopping up needs a real drone to head for:
+        // the centre of a few scattered survivors is often empty ground
+        // behind a wall. Ties go to the lower number, whatever the threads.
+        let mut beacon = [None; 2];
+        let mut best = [f32::INFINITY; 2];
+        for i in 0..n {
+            if !self.bars.is_empty() && self.alive[i] {
+                let t = self.team[i] as usize;
+                let (dx, dy) = (self.px[i] - cx[1 - t], self.py[i] - cy[1 - t]);
+                let d2 = dx * dx + dy * dy;
+                if d2 < best[t] {
+                    best[t] = d2;
+                    beacon[t] = Some([self.px[i], self.py[i]]);
+                }
+            }
+        }
+        let frame = Frame {
+            cx,
+            cy,
+            last_stand,
+            beacon,
+        };
         let mut acts = std::mem::take(&mut self.acts);
         self.decide(&mut acts, &frame);
 
@@ -1003,10 +1026,49 @@ impl Flock {
         });
     }
 
+    /// Where to head for when a bar lies between `from` and `to`: just past
+    /// the free end of the nearest such bar that makes the shorter trip.
+    fn way_round(&self, from: [f32; 2], to: [f32; 2]) -> Option<[f32; 2]> {
+        let mut blocking: Option<(&Bar, f32)> = None;
+        for b in &self.bars {
+            if b.crosses(from, to) {
+                let n = b.nearest(from);
+                let d = (n[0] - from[0]).hypot(n[1] - from[1]);
+                if blocking.is_none_or(|(_, best)| d < best) {
+                    blocking = Some((b, d));
+                }
+            }
+        }
+        let (b, _) = blocking?;
+        let a = b.long();
+        let mut pick: Option<([f32; 2], f32)> = None;
+        for end in 0..2 {
+            if !b.open[end] {
+                continue;
+            }
+            let mut p = [(b.min[0] + b.max[0]) / 2.0, (b.min[1] + b.max[1]) / 2.0];
+            p[a] = if end == 0 {
+                b.min[a] - BAR_MARGIN * 1.5
+            } else {
+                b.max[a] + BAR_MARGIN * 1.5
+            };
+            let trip = (p[0] - from[0]).hypot(p[1] - from[1]) + (to[0] - p[0]).hypot(to[1] - p[1]);
+            if pick.is_none_or(|(_, best)| trip < best) {
+                pick = Some((p, trip));
+            }
+        }
+        pick.map(|(p, _)| p)
+    }
+
     /// What drone `i` does this step. Reads the world, changes nothing.
     fn act(&self, i: usize, frame: &Frame) -> Act {
         let (w, h) = (self.width, self.height);
-        let Frame { cx, cy, last_stand } = *frame;
+        let Frame {
+            cx,
+            cy,
+            last_stand,
+            beacon,
+        } = *frame;
         let mut cooldown = self.cooldown[i];
         let mut fired_at = NO_TARGET;
         {
@@ -1110,10 +1172,14 @@ impl Flock {
                     sx += ax * 1.3 + bx * 0.7;
                     sy += ay * 1.3 + by * 0.7;
                 } else {
-                    let (tx, ty, _) = unit(
-                        self.px[j] + self.vx[j] * LEAD - x,
-                        self.py[j] + self.vy[j] * LEAD - y,
-                    );
+                    let mut aim = [
+                        self.px[j] + self.vx[j] * LEAD,
+                        self.py[j] + self.vy[j] * LEAD,
+                    ];
+                    if let Some(p) = self.way_round([x, y], [self.px[j], self.py[j]]) {
+                        aim = p;
+                    }
+                    let (tx, ty, _) = unit(aim[0] - x, aim[1] - y);
                     sx += tx * d.attack;
                     sy += ty * d.attack;
                 }
@@ -1134,7 +1200,14 @@ impl Flock {
                 let e = 1 - t;
                 let (ax, ay, dist) = unit(cx[e] - cx[t], cy[e] - cy[t]);
                 let off = self.wing[i] * d.flank * (h * 0.45).min(dist * 0.6);
-                let (ox, oy, _) = unit(cx[e] - ay * off - x, cy[e] + ax * off - y);
+                let mut goal = [cx[e] - ay * off, cy[e] + ax * off];
+                if let (true, Some(p)) = (last_stand[e], beacon[e]) {
+                    goal = p;
+                }
+                if let Some(p) = self.way_round([x, y], goal) {
+                    goal = p;
+                }
+                let (ox, oy, _) = unit(goal[0] - x, goal[1] - y);
                 sx += ox * 0.6;
                 sy += oy * 0.6;
             }
@@ -2094,6 +2167,104 @@ mod tests {
                 mean < 0.05 && worst < 0.2,
                 "{layout:?}: {mean} mean, {worst} worst"
             );
+        }
+    }
+
+    /// A drone whose way is blocked heads for just past the free end of the
+    /// bar in the way, the nearer one; a clear line needs no detour.
+    #[test]
+    fn a_blocked_drone_heads_for_the_nearer_free_end() {
+        let flock = Flock::new(&Config {
+            width: 1700.0,
+            height: 1000.0,
+            ..barred(Layout::Bar, 1)
+        });
+        // The bar stands in the middle, from 300 to 700 down the field.
+        let (left, right) = ([600.0, 0.0], [1100.0, 0.0]);
+        let at = |from: [f32; 2], to: [f32; 2], y: f32| flock.way_round([from[0], y], [to[0], y]);
+        assert_eq!(at(left, right, 150.0), None, "above the bar");
+        assert_eq!(at(left, right, 850.0), None, "below the bar");
+        let up = at(left, right, 400.0).expect("blocked near the top");
+        let down = at(left, right, 600.0).expect("blocked near the bottom");
+        assert_eq!(up[0], 850.0);
+        assert!(up[1] < 300.0 && up[1] > 200.0, "{up:?}");
+        assert!(down[1] > 700.0 && down[1] < 800.0, "{down:?}");
+        // From the other side it is the same way round.
+        assert_eq!(at(right, left, 400.0), Some(up));
+
+        // A closed end is a corner: there is no way round it.
+        let wheel = Flock::new(&Config {
+            width: 1700.0,
+            height: 1000.0,
+            ..barred(Layout::Pinwheel, 1)
+        });
+        for b in &wheel.bars {
+            let a = b.long();
+            let mid = [(b.min[0] + b.max[0]) / 2.0, (b.min[1] + b.max[1]) / 2.0];
+            let (mut from, mut to) = (mid, mid);
+            from[1 - a] = b.min[1 - a] - 20.0;
+            to[1 - a] = b.max[1 - a] + 20.0;
+            let p = wheel.way_round(from, to).expect("blocked");
+            let closed = if b.open[0] { 1 } else { 0 };
+            let end = if closed == 0 { b.min[a] } else { b.max[a] };
+            assert!(
+                (p[a] - end).abs() > (b.max[a] - b.min[a]) * 0.9,
+                "{b:?}: sent to {p:?}"
+            );
+        }
+    }
+
+    /// The stalemate this guards against: drones pinned against a wall with
+    /// the enemy on the other side, and a fleet mopping up that circles an
+    /// empty centre. No battle may go long without a kill, and few drones
+    /// may be touching a wall at any time.
+    #[test]
+    fn battles_among_barriers_never_stall() {
+        for layout in Layout::ALL {
+            for (sizes, rocks) in [([1200, 1200], 0), ([1200, 240], 0), ([1000, 1000], 8)] {
+                let (mut longest, mut stuck, mut steps) = (0.0f32, 0.0f32, 0u32);
+                for seed in 0..6u64 {
+                    let s = seed as usize;
+                    let mut flock = Flock::new(&Config {
+                        width: 1700.0,
+                        height: 1000.0,
+                        size: sizes,
+                        rocks,
+                        doctrine: [Doctrine::ALL[s % 4], Doctrine::ALL[(s / 4 + 1) % 4]],
+                        formation: [Formation::ALL[s % 9], Formation::ALL[(s * 5 + 2) % 9]],
+                        ..barred(layout, seed)
+                    });
+                    let mut quiet = 0.0f32;
+                    while !flock.finished() {
+                        flock.step();
+                        quiet = if flock.deaths.is_empty() {
+                            quiet + DT
+                        } else {
+                            0.0
+                        };
+                        longest = longest.max(quiet);
+                        let living = (flock.count[0] + flock.count[1]).max(1) as f32;
+                        let touching = flock
+                            .drones()
+                            .filter(|d| flock.bars.iter().any(|b| b.holds([d.x, d.y], 2.0)))
+                            .count() as f32;
+                        stuck += touching / living;
+                        steps += 1;
+                    }
+                    assert!(flock.time < TIME_LIMIT, "{layout:?} {sizes:?} seed {seed}");
+                }
+                let share = stuck / steps as f32;
+                println!(
+                    "{:<9} {sizes:?} rocks {rocks}: longest lull {longest:.1} s, touching {:.2}%",
+                    layout.name(),
+                    share * 100.0
+                );
+                assert!(
+                    longest < 12.0,
+                    "{layout:?} {sizes:?}: {longest} s without a kill"
+                );
+                assert!(share < 0.01, "{layout:?} {sizes:?}: {share} touching");
+            }
         }
     }
 

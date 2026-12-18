@@ -151,8 +151,12 @@ every core.
   to both, and bars push drones out after rocks do, so a drone pressed
   between them ends up outside the bar (briefly inside the rock). In the
   window the rocks and the barriers are separate pickers. Drones
-  have no pathfinding: they turn along a wall and go round its end, so a
-  layout with dead ends (a maze, a room) will trap them.
+  have no pathfinding, only two cheap rules: one whose way is blocked heads
+  for just past the free end of the bar in the way (`Flock::way_round`),
+  and a fleet mopping up heads for a real surviving enemy, the `beacon`,
+  not the enemy centre. Both apply only among barriers, so battles without
+  them are untouched. A layout with dead ends (a maze, a room) will still
+  trap drones.
 - **Incremental builds are off** (`Cargo.toml`). On cleo the incremental
   cache was repeatedly left half-written and failed the link.
 - **Nothing in the window takes space from the field.** Settings, statistics
