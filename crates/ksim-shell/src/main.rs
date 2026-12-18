@@ -47,6 +47,9 @@ const STEP_BUDGET: Duration = Duration::from_millis(12);
 const FPS_WINDOW: Duration = Duration::from_millis(500);
 /// Seconds the settings stay up at launch before the battles start by themselves.
 const LAUNCH_WAIT: f32 = 10.0;
+/// The smallest a dart is drawn, as a share of its size on a field shown at
+/// one point to the world unit.
+const DART_SMALLEST: f32 = 0.6;
 const SPEEDS: [usize; 4] = [1, 2, 4, 8];
 const KEYS: &str = "Tab settings · Space pause · R new battle · S stats · G graph · 1 2 4 8 speed";
 
@@ -365,7 +368,9 @@ impl Shell {
         let callback = darts::DartCallback {
             darts,
             xform: view.clip_transform(),
-            size: 1.0,
+            // On a field drawn much smaller than life a dart would shrink to
+            // a speck, so it is never drawn below this share of full size.
+            size: (DART_SMALLEST / view.scale).max(1.0),
         };
         painter.add(egui_wgpu::Callback::new_paint_callback(rect, callback));
         let hud = Hud {
