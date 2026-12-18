@@ -8,18 +8,19 @@
 - Nothing in flight. Sprints 001 (native port), 002 (varied battles, unequal
   fleets, session stats), 003 (multithreaded step), 004 (settings flyout, the
   field fills the window), 005 (rocks bounce and break up), 006 (asteroid
-  flow), 007 (static barriers) and 008 (mixed fields) are done; see `sprints/`.
+  flow), 007 (static barriers), 008 (mixed fields) and 009 (drones go round walls)
+  are done; see `sprints/`.
 
 ## Next
 
 - Decide the project's single home machine and deploy with `knarr` (after
   Ken's Christmas 2026 trip; until then there are two working clones).
-- Drones pin against walls and can stall a battle (korg 5510). Likely cure:
-  pathfinding that runs only when a bar is in the way, for the three
-  layouts first; then mazes and a room with doors (korg 5507).
-- Moving barriers: doors that open and close (korg 5508).
+- Pathfinding for layouts with dead ends, then mazes and a room with doors
+  (korg 5507, proposal 5513). Sprint 009's way-round rule handles the three
+  open layouts without it.
+- Moving barriers: doors that open and close (korg 5508, proposal 5514).
 - Drawing is now the limit at large fleets, not the step: tracers and
-  explosions are drawn on the CPU (korg 5492). At 50,000 a side the step fits a
+  explosions are drawn on the CPU (korg 5492, proposal 5512). At 50,000 a side the step fits a
   60 fps frame only on a field big enough to spread the fleets out; packed
   into a window-sized field it takes 100 ms or more (measured on cleo after
   sprint 006).
