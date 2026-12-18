@@ -42,6 +42,14 @@ const LAUNCH_FLEET: usize = 1500;
 const LAUNCH_ROCKS: usize = 12;
 /// The most drifting rocks an asteroid flow starts with, besides its stream.
 const FLOW_DRIFTERS: usize = 4;
+/// The largest fleet that holds the display's frame rate on both machines.
+/// Above it the settings warn that the battle will run slow.
+const SOFT_CAP: usize = 6_000;
+/// The largest fleet the slider offers. The field stays the size of the
+/// canvas whatever the fleets, so past this the drones are a solid mass and
+/// a step takes longer than a frame even on the faster machine.
+const HARD_CAP: usize = 20_000;
+const _: () = assert!(LAUNCH_FLEET <= SOFT_CAP && SOFT_CAP < HARD_CAP);
 
 /// The rocks on a field.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -520,10 +528,16 @@ impl Scene for FlockScene {
                     let formation = &mut self.setup.formation[team];
                     picker(ui, id, formation, &Formation::ALL, Formation::name, used);
                     let size = &mut self.setup.size[team];
-                    ui.add(egui::Slider::new(size, 50..=50_000).logarithmic(true));
+                    ui.add(egui::Slider::new(size, 50..=HARD_CAP).logarithmic(true));
                     ui.end_row();
                 }
             });
+        if self.setup.size.iter().any(|&size| size > SOFT_CAP) {
+            ui.label(weak(&format!(
+                "Above {SOFT_CAP} a side the battle drops below 60 frames a second \
+                 and may run slower than real time."
+            )));
+        }
         ui.checkbox(
             &mut self.setup.random_sizes,
             "random sizes: each battle, 20% to 100% of the size above",
