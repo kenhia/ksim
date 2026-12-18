@@ -723,9 +723,16 @@ impl Flock {
             }
         }
         for t in 0..2 {
-            let c = self.count[t].max(1) as f32;
-            cx[t] /= c;
-            cy[t] /= c;
+            if self.count[t] == 0 {
+                // Nobody left: the winners gather in the middle of the field
+                // rather than chase a centre that would otherwise be the
+                // top left corner.
+                (cx[t], cy[t]) = (self.width / 2.0, self.height / 2.0);
+            } else {
+                let c = self.count[t] as f32;
+                cx[t] /= c;
+                cy[t] /= c;
+            }
         }
         let last_stand = [0, 1].map(|t| (self.count[t] as f32) < self.start[t] as f32 * LAST_STAND);
 
@@ -2266,6 +2273,38 @@ mod tests {
                 assert!(share < 0.01, "{layout:?} {sizes:?}: {share} touching");
             }
         }
+    }
+
+    /// The window keeps stepping while the result is shown. The winners then
+    /// gather in the middle of the field, not in a corner.
+    #[test]
+    fn the_winners_gather_in_the_middle_once_the_battle_is_over() {
+        let mut flock = Flock::new(&Config {
+            size: [60, 400],
+            ..small(4)
+        });
+        while !flock.finished() {
+            flock.step();
+        }
+        assert_eq!(flock.count[0], 0, "the small side should lose");
+        let (w, h) = (flock.width, flock.height);
+        let spread = |flock: &Flock| {
+            let n = flock.count[1] as f32;
+            let far = flock
+                .drones()
+                .map(|d| (d.x - w / 2.0).hypot(d.y - h / 2.0))
+                .sum::<f32>();
+            far / n
+        };
+        for _ in 0..600 {
+            flock.step();
+        }
+        let after = spread(&flock);
+        let corner = (w / 2.0).hypot(h / 2.0);
+        assert!(
+            after < corner * 0.35,
+            "mean {after} from the middle, corner at {corner}"
+        );
     }
 
     #[test]

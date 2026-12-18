@@ -186,6 +186,9 @@ struct Shell {
     /// When the frames now being counted for `fps` began, and how many.
     counting: (Instant, u32),
     steps: u64,
+    /// Seconds spent stepping the scene and building what to draw, in all.
+    /// The rest of a frame is egui, the GPU and waiting for the display.
+    spent: [f32; 2],
     started: Instant,
     screenshot_requested: bool,
     screenshot_saved: Arc<AtomicBool>,
@@ -211,6 +214,7 @@ impl Shell {
             frames: 0,
             counting: (Instant::now(), 0),
             steps: 0,
+            spent: [0.0; 2],
             started: Instant::now(),
             screenshot_requested: false,
             screenshot_saved: Arc::new(AtomicBool::new(false)),
@@ -344,12 +348,15 @@ impl Shell {
     fn canvas(&mut self, ui: &mut egui::Ui, dt: f32) {
         let (rect, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
         self.scene.set_canvas([rect.width(), rect.height()]);
+        let began = Instant::now();
         if !self.paused && !self.flyout {
             self.advance(dt);
         }
+        self.spent[0] += began.elapsed().as_secs_f32();
         if !self.scene.frozen() {
             self.shown = (self.fps, self.step_ms);
         }
+        let began = Instant::now();
         let view = View::fit(rect, self.scene.world());
         let painter = ui.painter_at(rect);
         self.scene.underlay(&painter, &view);
@@ -368,6 +375,7 @@ impl Shell {
             step_ms: self.shown.1,
         };
         self.scene.overlay(&painter, &view, &hud);
+        self.spent[1] += began.elapsed().as_secs_f32();
         if self.paused && !self.flyout {
             painter.text(
                 rect.center_top() + egui::vec2(0.0, 12.0),
@@ -408,14 +416,21 @@ impl Shell {
         // Give a pending screenshot a little grace, but never hang on it.
         if !self.closing && elapsed >= limit && (!shot_pending || elapsed >= limit + 3.0) {
             self.closing = true;
+            let frames = self.frames.max(1) as f32;
+            let [stepping, building] = self.spent.map(|s| s * 1000.0 / frames);
+            let frame = elapsed * 1000.0 / frames;
             println!(
                 "ksim: {} frames in {:.1} s ({:.0} fps), {} steps, {:.2} ms/step, {}",
                 self.frames,
                 elapsed,
-                self.frames as f32 / elapsed,
+                frames / elapsed,
                 self.steps,
                 self.step_ms,
                 self.scene.status(),
+            );
+            println!(
+                "ksim: a frame took {frame:.1} ms: {stepping:.1} stepping, {building:.1} building the picture, {:.1} drawing and waiting",
+                frame - stepping - building,
             );
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
