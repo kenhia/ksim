@@ -161,6 +161,11 @@ every core.
   trap drones.
 - **Incremental builds are off** (`Cargo.toml`). On cleo the incremental
   cache was repeatedly left half-written and failed the link.
+- **The field is the size of the canvas, whatever the fleets.** A field that
+  grows with them was tried in sprint 011 and dropped for its look. Instead
+  the fleet sliders stop at 20,000 a side (`HARD_CAP`) and the settings warn
+  above 6,000 (`SOFT_CAP`), the most that holds the display rate on both
+  machines. `--fleet N` is not capped.
 - **Nothing in the window takes space from the field.** Settings, statistics
   and the graph are drawn over it. Settings changed in the flyout wait for the
   next battle; only doctrine can go into a running one ("apply now").
