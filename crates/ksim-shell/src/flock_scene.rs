@@ -42,19 +42,14 @@ const LAUNCH_FLEET: usize = 1500;
 const LAUNCH_ROCKS: usize = 12;
 /// The most drifting rocks an asteroid flow starts with, besides its stream.
 const FLOW_DRIFTERS: usize = 4;
-/// The least room a drone is given, in square world units. A canvas too
-/// small for the fleets at this crowding gets a larger field, drawn scaled
-/// down: a packed field costs several times as much to step.
-const ROOM_PER_DRONE: f32 = 300.0;
-/// The canvas assumed before the window has told the scene its size.
-const FIRST_CANVAS: [f32; 2] = [1024.0, 768.0];
-
-/// The field for `drones` drones on a canvas: the canvas itself while there
-/// is room, otherwise the same shape grown until there is.
-fn field_for(canvas: [f32; 2], drones: usize) -> [f32; 2] {
-    let grow = (drones as f32 * ROOM_PER_DRONE / (canvas[0] * canvas[1])).sqrt();
-    canvas.map(|side| side * grow.max(1.0))
-}
+/// The largest fleet that holds the display's frame rate on both machines.
+/// Above it the settings warn that the battle will run slow.
+const SOFT_CAP: usize = 6_000;
+/// The largest fleet the slider offers. The field stays the size of the
+/// canvas whatever the fleets, so past this the drones are a solid mass and
+/// a step takes longer than a frame even on the faster machine.
+const HARD_CAP: usize = 20_000;
+const _: () = assert!(LAUNCH_FLEET <= SOFT_CAP && SOFT_CAP < HARD_CAP);
 
 /// The rocks on a field.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -175,9 +170,7 @@ impl Setup {
 
     /// Turn the controls into one concrete battle. Every random choice is a
     /// function of the seed, so a battle replays from its seed and setup.
-    /// One concrete battle. The field is the canvas, or larger if the fleets
-    /// need the room; see [`field_for`].
-    fn resolve(&self, seed: u64, canvas: [f32; 2]) -> Config {
+    fn resolve(&self, seed: u64, field: [f32; 2]) -> Config {
         // One independent draw per choice: `slot` names the choice.
         let draw = |slot: u64| hash01(seed, slot, 0x5E7);
         let pick = |slot: u64, count: usize| ((draw(slot) * count as f32) as usize).min(count - 1);
@@ -214,7 +207,6 @@ impl Setup {
                 Bars::Laid(Layout::ALL[pick(9, Layout::ALL.len())])
             }
         });
-        let field = field_for(canvas, a.2 + b.2);
         Config {
             width: field[0],
             height: field[1],
@@ -325,7 +317,7 @@ impl FlockScene {
             },
             None => Setup::launch(),
         };
-        let cfg = setup.resolve(1, FIRST_CANVAS);
+        let cfg = setup.resolve(1, [1024.0, 768.0]);
         FlockScene {
             flock: Flock::new(&cfg),
             cfg,
@@ -345,12 +337,12 @@ impl FlockScene {
     }
 
     fn begin(&mut self) {
-        let canvas = if self.canvas[0] > 1.0 && self.canvas[1] > 1.0 {
+        let field = if self.canvas[0] > 1.0 && self.canvas[1] > 1.0 {
             self.canvas
         } else {
-            FIRST_CANVAS
+            [self.cfg.width, self.cfg.height]
         };
-        self.cfg = self.setup.resolve(self.seed, canvas);
+        self.cfg = self.setup.resolve(self.seed, field);
         self.flock = Flock::new(&self.cfg);
         self.tracers.clear();
         self.booms.clear();
@@ -468,14 +460,12 @@ impl FlockScene {
             format!(
                 "{} drones · {} rocks",
                 now[0] + now[1],
-                self.flock.rocks.len(),
+                self.flock.rocks.len()
             ),
             format!(
-                "seed {} · {:.1} s · {:.0}×{:.0}",
+                "seed {} · {:.1} s",
                 self.seed,
-                self.decided.map_or(self.flock.time, |d| d.time),
-                self.flock.width,
-                self.flock.height,
+                self.decided.map_or(self.flock.time, |d| d.time)
             ),
         ]
     }
@@ -538,10 +528,16 @@ impl Scene for FlockScene {
                     let formation = &mut self.setup.formation[team];
                     picker(ui, id, formation, &Formation::ALL, Formation::name, used);
                     let size = &mut self.setup.size[team];
-                    ui.add(egui::Slider::new(size, 50..=50_000).logarithmic(true));
+                    ui.add(egui::Slider::new(size, 50..=HARD_CAP).logarithmic(true));
                     ui.end_row();
                 }
             });
+        if self.setup.size.iter().any(|&size| size > SOFT_CAP) {
+            ui.label(weak(&format!(
+                "Above {SOFT_CAP} a side the battle drops below 60 frames a second \
+                 and may run slower than real time."
+            )));
+        }
         ui.checkbox(
             &mut self.setup.random_sizes,
             "random sizes: each battle, 20% to 100% of the size above",
@@ -597,8 +593,8 @@ impl Scene for FlockScene {
     fn settings_closed(&mut self) {
         if self.setup.apply_now {
             // Random stays whatever this battle's seed chose.
-            // Only the doctrine is taken, so the canvas does not matter.
-            let doctrine = self.setup.resolve(self.seed, FIRST_CANVAS).doctrine;
+            let field = [self.cfg.width, self.cfg.height];
+            let doctrine = self.setup.resolve(self.seed, field).doctrine;
             self.cfg.doctrine = doctrine;
             self.flock.doctrine = doctrine;
         }
@@ -835,11 +831,9 @@ impl Scene for FlockScene {
     fn status(&self) -> String {
         let [a, b] = self.flock.count;
         format!(
-            "{} drones · {} rocks · field {:.0}x{:.0} · seed {} · {:.1} s · {} battles",
+            "{} drones · {} rocks · seed {} · {:.1} s · {} battles",
             a + b,
             self.flock.rocks.len(),
-            self.flock.width,
-            self.flock.height,
             self.seed,
             self.decided.map_or(self.flock.time, |d| d.time),
             self.session.battles,
@@ -1087,65 +1081,6 @@ mod tests {
         scene.setup.apply_now = true;
         scene.settings_closed();
         assert_eq!(scene.flock.doctrine, chosen);
-    }
-
-    /// While the fleets have room the field is the canvas, so every battle
-    /// at the sizes an untouched window plays is what it always was.
-    #[test]
-    fn a_field_with_room_is_the_canvas() {
-        let canvas = [1280.0, 800.0];
-        assert_eq!(field_for(canvas, 2), canvas);
-        assert_eq!(field_for(canvas, 2 * LAUNCH_FLEET), canvas);
-        let cfg = Setup::reference(LAUNCH_FLEET, 5, false, None).resolve(3, canvas);
-        assert_eq!([cfg.width, cfg.height], canvas);
-    }
-
-    /// Past that the field grows: the same shape, and never less room for a
-    /// drone than [`ROOM_PER_DRONE`].
-    #[test]
-    fn a_crowded_field_grows_and_keeps_its_shape() {
-        for canvas in [[1280.0, 800.0], [936.0, 1018.0], [2560.0, 1400.0]] {
-            let mut last = 0.0;
-            for fleet in [3_000, 6_000, 12_000, 50_000] {
-                let cfg = Setup::reference(fleet, 5, false, None).resolve(3, canvas);
-                let room = cfg.width * cfg.height / (2 * fleet) as f32;
-                assert!(
-                    room >= ROOM_PER_DRONE * 0.999,
-                    "{fleet} on {canvas:?}: {room}"
-                );
-                // A field that grew has just the room it needs and no more.
-                if cfg.width > canvas[0] {
-                    assert!(
-                        room <= ROOM_PER_DRONE * 1.001,
-                        "{fleet} on {canvas:?}: {room}"
-                    );
-                }
-                let shape = (cfg.width / cfg.height) / (canvas[0] / canvas[1]);
-                assert!((shape - 1.0).abs() < 1e-4, "{fleet} on {canvas:?}");
-                assert!(
-                    cfg.width >= last,
-                    "a bigger fleet never gets a smaller field"
-                );
-                last = cfg.width;
-            }
-        }
-    }
-
-    /// The field follows the fleets this battle actually has, random sizes
-    /// included, and is the same every time for the same seed and canvas.
-    #[test]
-    fn the_field_follows_the_fleets_the_seed_chose() {
-        let setup = Setup {
-            size: [20_000; 2],
-            ..all_random()
-        };
-        let canvas = [1280.0, 800.0];
-        for seed in 0..50 {
-            let cfg = setup.resolve(seed, canvas);
-            assert_eq!(cfg, setup.resolve(seed, canvas));
-            let field = field_for(canvas, cfg.size[0] + cfg.size[1]);
-            assert_eq!([cfg.width, cfg.height], field);
-        }
     }
 
     #[test]
