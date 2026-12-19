@@ -616,7 +616,9 @@ impl Scene for FlockScene {
              crossing the field and leaving, with at most {FLOW_DRIFTERS} drifting ones; \
              what breaks off the stream stays. Barriers are bars that stand still and \
              block shots. Rocks and barriers are chosen separately and ignore each \
-             other: a rock drifts straight through a bar."
+             other: a rock drifts straight through a bar. Rooms and the maze are drawn \
+             afresh each battle. Drawn asymmetric, the two sides get different \
+             ground; left to chance, that happens one battle in three."
         )));
         ui.separator();
         if ui.button("Reset stats").clicked() {
