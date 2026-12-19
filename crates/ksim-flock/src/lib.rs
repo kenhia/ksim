@@ -2330,6 +2330,191 @@ mod tests {
         }
     }
 
+    fn drawn(layout: Layout, seed: u64, lopsided: bool) -> Config {
+        Config {
+            width: 1700.0,
+            height: 1000.0,
+            size: [1200; 2],
+            lopsided,
+            ..barred(layout, seed)
+        }
+    }
+
+    /// Rooms and mazes have dead ends, which is what the routes are for.
+    /// Every battle is fought to a finish, no drone is ever inside a wall,
+    /// and once the fleets have met there is no long wait for the next kill.
+    #[test]
+    fn battles_among_rooms_and_in_mazes_are_fought_out() {
+        for layout in [Layout::Rooms, Layout::Maze] {
+            for (sizes, rocks) in [([1200, 1200], 0), ([1200, 240], 0), ([1000, 1000], 6)] {
+                let (mut longest, mut stuck, mut steps, mut slowest) =
+                    (0.0f32, 0.0f32, 0u32, 0.0f32);
+                for seed in 0..8u64 {
+                    let s = seed as usize;
+                    let mut flock = Flock::new(&Config {
+                        size: sizes,
+                        rocks,
+                        doctrine: [Doctrine::ALL[s % 4], Doctrine::ALL[(s / 4 + 1) % 4]],
+                        formation: [Formation::ALL[s % 9], Formation::ALL[(s * 5 + 2) % 9]],
+                        ..drawn(layout, seed, seed % 3 == 2)
+                    });
+                    let (mut quiet, mut met) = (0.0f32, false);
+                    while !flock.finished() {
+                        flock.step();
+                        met |= !flock.deaths.is_empty();
+                        quiet = if flock.deaths.is_empty() && met {
+                            quiet + DT
+                        } else {
+                            0.0
+                        };
+                        longest = longest.max(quiet);
+                        let living = (flock.count[0] + flock.count[1]).max(1) as f32;
+                        let mut touching = 0.0f32;
+                        for d in flock.drones() {
+                            let p = [d.x, d.y];
+                            assert!(
+                                !flock.bars.iter().any(|b| b.holds(p, -0.01)),
+                                "{layout:?} seed {seed}: drone in a wall"
+                            );
+                            if flock.bars.iter().any(|b| b.holds(p, 2.0)) {
+                                touching += 1.0;
+                            }
+                        }
+                        stuck += touching / living;
+                        steps += 1;
+                    }
+                    slowest = slowest.max(flock.time);
+                    assert!(
+                        flock.time < TIME_LIMIT,
+                        "{layout:?} {sizes:?} seed {seed}: undecided, {:?} left",
+                        flock.count
+                    );
+                }
+                let share = stuck / steps as f32;
+                println!(
+                    "{:<6} {sizes:?} rocks {rocks}: longest lull {longest:.1} s, touching {:.2}%, longest battle {slowest:.0} s",
+                    layout.name(),
+                    share * 100.0
+                );
+                assert!(
+                    longest < 20.0,
+                    "{layout:?} {sizes:?}: {longest} s without a kill"
+                );
+                // Fleets that meet in a corridor are pressed against its walls, so
+                // more drones touch one here than among the fixed layouts.
+                assert!(share < 0.04, "{layout:?} {sizes:?}: {share} touching");
+            }
+        }
+    }
+
+    #[test]
+    fn routes_never_make_the_result_depend_on_the_thread_count() {
+        for layout in [Layout::Rooms, Layout::Maze] {
+            let cfg = Config {
+                size: [900, 700],
+                formation: [Formation::Wedge, Formation::Scatter],
+                rocks: 3,
+                ..drawn(layout, 5, true)
+            };
+            let run = |threads: usize| {
+                let mut flock = Flock::new(&cfg);
+                flock.threads = threads;
+                for _ in 0..900 {
+                    flock.step();
+                }
+                (flock.checksum(), flock.count)
+            };
+            let single = run(1);
+            assert_eq!(run(1), single, "{layout:?} does not replay");
+            for threads in [2, 5, 16] {
+                assert_eq!(run(threads), single, "{layout:?}, {threads} threads");
+            }
+        }
+    }
+
+    /// An even draw is its own half turn, so like the fixed layouts it gives
+    /// neither side the better ground. A lopsided draw can, in one battle;
+    /// over many the draw itself favours neither side.
+    #[test]
+    fn mirror_matches_among_rooms_and_in_mazes_favour_neither_side() {
+        for layout in [Layout::Rooms, Layout::Maze] {
+            for lopsided in [false, true] {
+                let battles = 24;
+                let mut wins = [0u32; 2];
+                for seed in 0..battles {
+                    let cfg = Config {
+                        size: [300; 2],
+                        doctrine: [Doctrine::SWARM; 2],
+                        ..drawn(layout, seed, lopsided)
+                    };
+                    if let Outcome::Win(team) = Flock::new(&cfg).run() {
+                        wins[team as usize] += 1;
+                    }
+                }
+                println!(
+                    "{:<6} lopsided {lopsided}: left {}, right {}",
+                    layout.name(),
+                    wins[0],
+                    wins[1]
+                );
+                assert!(
+                    (5..=19).contains(&wins[0]),
+                    "{layout:?} lopsided {lopsided}: left won {} of {battles}, right {}",
+                    wins[0],
+                    wins[1],
+                );
+            }
+        }
+    }
+
+    /// A fleet starts inside its room, whatever its formation, apart from
+    /// the two formations that are centred on the field.
+    #[test]
+    fn fleets_start_inside_their_rooms() {
+        for formation in Formation::ALL {
+            if matches!(formation, Formation::Ring | Formation::Core) {
+                continue;
+            }
+            let flock = Flock::new(&Config {
+                formation: [formation; 2],
+                ..drawn(Layout::Rooms, 3, true)
+            });
+            // On this field the front walls stand at 544 and 1156, the top
+            // and bottom ones at 140 and 860, and a wall is 40 thick.
+            for d in flock.drones() {
+                let depth = if d.team == 0 { d.x } else { 1700.0 - d.x };
+                assert!(depth > 0.0 && depth < 524.0, "{formation:?}: {d:?}");
+                assert!(d.y > 160.0 && d.y < 840.0, "{formation:?}: {d:?}");
+            }
+        }
+    }
+
+    /// A drone flying fast at a thick wall is turned back from it. The point
+    /// it looks ahead to is then past the middle of the wall, and it must
+    /// not be pushed out of the far face.
+    #[test]
+    fn a_thick_wall_turns_a_fast_drone_back() {
+        let mut flock = Flock::new(&Config {
+            width: 1700.0,
+            height: 1000.0,
+            size: [1, 0],
+            ..barred(Layout::Bar, 1)
+        });
+        // The bar is 40 thick, from 830 to 870. Fly straight at its middle.
+        (flock.px[0], flock.py[0]) = (800.0, 500.0);
+        (flock.vx[0], flock.vy[0]) = (MAX_SPEED, 0.0);
+        for _ in 0..90 {
+            flock.step();
+            assert!(flock.px[0] <= 830.0, "through the wall at {}", flock.px[0]);
+        }
+        assert!(
+            flock.px[0] < 826.0 || flock.vx[0] <= 0.0,
+            "pinned at {} still pushing at {}",
+            flock.px[0],
+            flock.vx[0]
+        );
+    }
+
     /// The window keeps stepping while the result is shown. The winners then
     /// gather in the middle of the field, not in a corner.
     #[test]

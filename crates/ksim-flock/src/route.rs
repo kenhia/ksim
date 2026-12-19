@@ -21,6 +21,9 @@ const FAR: u32 = u32::MAX;
 /// How many cells downhill a drone aims, so its heading is not held to the
 /// eight directions of the grid.
 const LOOK: usize = 4;
+/// The extra cost of a step into a cell touching a wall's cells, and into
+/// one a cell further off, in tenths of a cell.
+const BESIDE: [u32; 2] = [12, 5];
 /// The eight neighbours of a cell and what a step to each costs, in tenths
 /// of a cell.
 const STEPS: [(i32, i32, u32); 8] = [
@@ -40,6 +43,9 @@ pub(crate) struct Routes {
     rows: usize,
     /// Cells a wall touches.
     closed: Vec<bool>,
+    /// What it costs extra to step into a cell beside a wall, so routes
+    /// keep a little clear of walls and corners where there is room to.
+    beside: Vec<u32>,
     /// For each fleet, each cell's distance from the nearest enemy drone.
     dist: [Vec<u32>; 2],
     /// Kept between fills so they do not allocate.
@@ -57,10 +63,34 @@ impl Routes {
                 .iter()
                 .any(|b| (0..2).all(|a| b.min[a] < min[a] + CELL && b.max[a] > min[a]));
         }
+        let mut beside = vec![0; cols * rows];
+        for (c, extra) in beside.iter_mut().enumerate() {
+            let (x, y) = ((c % cols) as i32, (c / cols) as i32);
+            let wall_within = |reach: i32| {
+                (-reach..=reach).any(|dy| {
+                    (-reach..=reach).any(|dx| {
+                        let (nx, ny) = (x + dx, y + dy);
+                        nx >= 0
+                            && ny >= 0
+                            && (nx as usize) < cols
+                            && (ny as usize) < rows
+                            && closed[ny as usize * cols + nx as usize]
+                    })
+                })
+            };
+            *extra = if wall_within(1) {
+                BESIDE[0]
+            } else if wall_within(2) {
+                BESIDE[1]
+            } else {
+                0
+            };
+        }
         Routes {
             cols,
             rows,
             closed,
+            beside,
             dist: [vec![FAR; cols * rows], vec![FAR; cols * rows]],
             heap: BinaryHeap::new(),
         }
@@ -95,7 +125,10 @@ impl Routes {
         STEPS.iter().filter_map(move |&(dx, dy, cost)| {
             let ok = open(x + dx, y + dy)
                 && (dx == 0 || dy == 0 || (open(x + dx, y) && open(x, y + dy)));
-            ok.then(|| ((y + dy) as usize * self.cols + (x + dx) as usize, cost))
+            ok.then(|| {
+                let n = (y + dy) as usize * self.cols + (x + dx) as usize;
+                (n, cost + self.beside[n])
+            })
         })
     }
 
@@ -226,5 +259,77 @@ impl Routes {
             }
         }
         (0..seen.len()).all(|c| seen[c] || self.closed[c])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::barrier::Layout;
+
+    /// One wall down the middle of a 400 by 300 field, with a way round at
+    /// the bottom only: the wall runs off the top.
+    fn walled() -> (Routes, Vec<Bar>) {
+        let mut bars = Layout::Bar.bars(400.0, 300.0);
+        bars[0].min[1] = -100.0;
+        bars[0].max[1] = 200.0;
+        (Routes::new(400.0, 300.0, &bars), bars)
+    }
+
+    #[test]
+    fn a_route_leads_round_the_end_of_a_wall() {
+        let (mut routes, bars) = walled();
+        routes.fill(0, [[300.0, 60.0]].into_iter(), &bars);
+        // Follow the route from the far side of the wall, a few cells at a
+        // time. It must arrive, and never pass through the wall.
+        let mut at = [100.0, 60.0];
+        let mut lowest = at[1];
+        for _ in 0..200 {
+            let Some(next) = routes.toward(0, at, &bars) else {
+                break;
+            };
+            assert!(!bars[0].crosses(at, next), "{at:?} to {next:?}");
+            at = next;
+            lowest = lowest.max(at[1]);
+        }
+        // The wall ends at 200, and a line along its end is not through it.
+        assert!(lowest >= 200.0, "never went round the bottom: {lowest}");
+        assert!(
+            (at[0] - 300.0).abs() < 16.0 && (at[1] - 60.0).abs() < 16.0,
+            "{at:?}"
+        );
+    }
+
+    #[test]
+    fn a_drone_against_a_wall_steps_off_it_on_its_own_side() {
+        let (mut routes, bars) = walled();
+        routes.fill(0, [[300.0, 60.0]].into_iter(), &bars);
+        // Touching the left face of the wall, level with the enemy.
+        let from = [bars[0].min[0] - 0.5, 60.0];
+        let to = routes.toward(0, from, &bars).expect("a way");
+        assert!(to[0] < bars[0].min[0], "{to:?}");
+        // And an enemy touching the right face is reached from the right.
+        routes.fill(0, [[bars[0].max[0] + 0.5, 60.0]].into_iter(), &bars);
+        let near = routes.cell([bars[0].max[0] + 20.0, 60.0]);
+        let over = routes.cell([bars[0].min[0] - 20.0, 60.0]);
+        assert!(routes.dist[0][near] < 60, "{}", routes.dist[0][near]);
+        assert!(routes.dist[0][over] > 200, "{}", routes.dist[0][over]);
+    }
+
+    #[test]
+    fn there_is_no_route_without_an_enemy_or_through_a_closed_wall() {
+        let (mut routes, mut bars) = walled();
+        routes.fill(0, std::iter::empty(), &bars);
+        assert_eq!(routes.toward(0, [100.0, 60.0], &bars), None);
+        // In the enemy's own cell there is nowhere further to go.
+        routes.fill(0, [[100.0, 60.0]].into_iter(), &bars);
+        assert_eq!(routes.toward(0, [101.0, 61.0], &bars), None);
+        // Close the gap at the bottom: the two halves no longer join.
+        bars[0].max[1] = 400.0;
+        let mut shut = Routes::new(400.0, 300.0, &bars);
+        assert!(!shut.joined());
+        shut.fill(0, [[300.0, 60.0]].into_iter(), &bars);
+        assert_eq!(shut.toward(0, [100.0, 60.0], &bars), None);
+        assert!(routes.joined());
     }
 }

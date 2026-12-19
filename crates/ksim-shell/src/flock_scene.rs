@@ -478,9 +478,14 @@ impl FlockScene {
         [
             format!("{:.0} fps · {:.2} ms/step", hud.fps, hud.step_ms),
             format!(
-                "{} drones · {} rocks",
+                "{} drones · {} rocks{}",
                 now[0] + now[1],
-                self.flock.rocks.len()
+                self.flock.rocks.len(),
+                if self.cfg.lopsided {
+                    " · uneven ground"
+                } else {
+                    ""
+                }
             ),
             format!(
                 "seed {} · {:.1} s",
@@ -885,6 +890,7 @@ mod tests {
             kind: Some(Rocks::Drifting),
             rocks: 6,
             bars: Some(Bars::None),
+            lopsided: Some(false),
             apply_now: false,
         }
     }
@@ -896,6 +902,7 @@ mod tests {
             random_sizes: true,
             kind: None,
             bars: None,
+            lopsided: None,
             ..fixed()
         }
     }
@@ -961,6 +968,42 @@ mod tests {
         assert!(battles.iter().any(|c| c.formation[0] != c.formation[1]));
     }
 
+    /// Left to chance, a battle among rooms or in a maze is lopsided one
+    /// time in three. A fixed layout never is, whatever the setting says,
+    /// and a setting that is not left to chance is kept.
+    #[test]
+    fn a_third_of_random_rooms_and_mazes_are_lopsided() {
+        let setup = all_random();
+        let (mut drawn, mut lopsided) = (0usize, 0usize);
+        for seed in 0..6000 {
+            let cfg = setup.resolve(seed, FIELD);
+            if cfg.barriers.is_some_and(Layout::drawn) {
+                drawn += 1;
+                lopsided += usize::from(cfg.lopsided);
+            } else {
+                assert!(!cfg.lopsided, "seed {seed}: {:?}", cfg.barriers);
+            }
+        }
+        let share = lopsided as f32 / drawn as f32;
+        assert!(
+            drawn > 1000 && (share - 1.0 / 3.0).abs() < 0.04,
+            "{lopsided} of {drawn}"
+        );
+
+        for (bars, asked, expected) in [
+            (Layout::Maze, true, true),
+            (Layout::Rooms, false, false),
+            (Layout::Pinwheel, true, false),
+        ] {
+            let setup = Setup {
+                bars: Some(Bars::Laid(bars)),
+                lopsided: Some(asked),
+                ..all_random()
+            };
+            assert!((0..50).all(|seed| setup.resolve(seed, FIELD).lopsided == expected));
+        }
+    }
+
     /// Rocks and barriers are drawn separately, and a random barriers draw is
     /// none half the time. So of every six battles one is open, two have
     /// rocks only, one has barriers only and two have both.
@@ -1002,7 +1045,13 @@ mod tests {
             (Some(Layout::Pinwheel), 0, false)
         );
         assert_eq!(fixed().resolve(1, FIELD).barriers, None);
-        let mixed = Setup::reference(300, 3, true, Some(Layout::Bar)).resolve(1, FIELD);
+        let field = Reference {
+            rocks: 3,
+            flow: true,
+            barriers: Some(Layout::Bar),
+            lopsided: false,
+        };
+        let mixed = Setup::reference(300, field).resolve(1, FIELD);
         assert_eq!(
             (mixed.barriers, mixed.rocks, mixed.flow),
             (Some(Layout::Bar), 3, true)
@@ -1069,7 +1118,7 @@ mod tests {
         // A fleet size alone asks for the fixed battle used for timing.
         assert_eq!(
             FlockScene::new(false, Some(300), Reference::default()).setup,
-            Setup::reference(300, 5, false, None)
+            Setup::reference(300, Reference::default())
         );
         let both = FlockScene::new(true, Some(300), Reference::default()).setup;
         assert!(both.random_sizes && both.size == [300; 2]);

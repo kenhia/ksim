@@ -509,6 +509,107 @@ mod tests {
         assert!(!bar.crosses([40.0, -10.0], [40.0, 110.0]));
     }
 
+    const DRAWN: [Layout; 2] = [Layout::Rooms, Layout::Maze];
+    const FIELDS: [(f32, f32); 4] = [
+        (640.0, 480.0),
+        (1280.0, 800.0),
+        (1700.0, 1000.0),
+        (936.0, 1018.0),
+    ];
+
+    fn own_half_turn(bars: &[Bar], w: f32, h: f32) -> bool {
+        let rect = |b: &Bar| [b.min[0], b.min[1], b.max[0], b.max[1]];
+        bars.iter().all(|b| {
+            let image = [w - b.max[0], h - b.max[1], w - b.min[0], h - b.min[1]];
+            bars.iter()
+                .any(|o| (0..4).all(|k| (rect(o)[k] - image[k]).abs() < 0.01))
+        })
+    }
+
+    #[test]
+    fn an_even_draw_is_its_own_half_turn_and_a_lopsided_one_seldom_is() {
+        for layout in DRAWN {
+            let mut even = 0;
+            for seed in 0..40 {
+                for (w, h) in FIELDS {
+                    let bars = layout.bars_for(w, h, seed, false);
+                    assert!(own_half_turn(&bars, w, h), "{layout:?} seed {seed}");
+                }
+                let (w, h) = FIELDS[2];
+                even += u32::from(own_half_turn(&layout.bars_for(w, h, seed, true), w, h));
+            }
+            assert!(
+                even < 4,
+                "{layout:?}: {even} of 40 lopsided draws were even"
+            );
+        }
+    }
+
+    #[test]
+    fn a_draw_follows_from_its_seed() {
+        for layout in DRAWN {
+            for lopsided in [false, true] {
+                let draw = |seed| layout.bars_for(1280.0, 800.0, seed, lopsided);
+                assert_eq!(draw(7), draw(7));
+                let different = (1..20).filter(|&seed| draw(seed) != draw(0)).count();
+                assert!(different > 15, "{layout:?}: {different} of 19 differ");
+            }
+        }
+    }
+
+    /// The promise that no fleet is ever walled off from the other.
+    #[test]
+    fn every_drawn_layout_can_be_crossed() {
+        for layout in DRAWN {
+            for lopsided in [false, true] {
+                for seed in 0..60 {
+                    for (w, h) in FIELDS {
+                        let bars = layout.bars_for(w, h, seed, lopsided);
+                        assert!(
+                            crate::route::Routes::new(w, h, &bars).joined(),
+                            "{layout:?} seed {seed} on {w}x{h}, lopsided {lopsided}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn each_room_has_two_doorways() {
+        for seed in 0..40 {
+            for lopsided in [false, true] {
+                // Three walls a room, and each doorway cuts one in two.
+                let bars = Layout::Rooms.bars_for(1280.0, 800.0, seed, lopsided);
+                assert_eq!(bars.len(), 10, "seed {seed}");
+                assert!(bars
+                    .iter()
+                    .all(|b| b.min[0] < b.max[0] && b.min[1] < b.max[1]));
+            }
+        }
+    }
+
+    #[test]
+    fn a_maze_has_walls_and_leaves_the_fleets_columns_open() {
+        for seed in 0..40 {
+            for (w, h) in FIELDS {
+                let bars = Layout::Maze.bars_for(w, h, seed, seed % 2 == 1);
+                // A small field has few cells, and a draw may wall almost none.
+                assert!(
+                    bars.len() >= if w >= 1280.0 { 3 } else { 1 },
+                    "seed {seed} on {w}x{h}: {}",
+                    bars.len()
+                );
+                let (across, _) = maze_cells(w, h);
+                let column = w / across as f32;
+                let t = thickness(w, h);
+                for b in bars.iter().filter(|b| b.long() == 0) {
+                    assert!(b.min[0] > column - t && b.max[0] < w - column + t, "{b:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn names_round_trip() {
         for l in Layout::ALL {
