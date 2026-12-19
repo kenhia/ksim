@@ -478,19 +478,17 @@ impl FlockScene {
         [
             format!("{:.0} fps · {:.2} ms/step", hud.fps, hud.step_ms),
             format!(
-                "{} drones · {} rocks{}",
+                "{} drones · {} rocks",
                 now[0] + now[1],
-                self.flock.rocks.len(),
-                if self.cfg.lopsided {
-                    " · uneven ground"
-                } else {
-                    ""
-                }
+                self.flock.rocks.len()
             ),
+            // Short, so the line fits the panel: the ground was drawn
+            // asymmetric, and this battle was not an even fight.
             format!(
-                "seed {} · {:.1} s",
+                "seed {} · {:.1} s{}",
                 self.seed,
-                self.decided.map_or(self.flock.time, |d| d.time)
+                self.decided.map_or(self.flock.time, |d| d.time),
+                if self.cfg.lopsided { " · uneven" } else { "" }
             ),
         ]
     }
@@ -749,15 +747,19 @@ impl Scene for FlockScene {
         }
         // Over the rocks, so a wall stays readable while a rock drifts through.
         // Bars look built: a flat fill and straight edges.
-        for bar in &self.flock.bars {
-            let rect = egui::Rect::from_two_pos(view.to_screen(bar.min), view.to_screen(bar.max));
-            painter.rect_filled(rect, 0.0, BAR_FILL);
-            painter.rect_stroke(
-                rect,
-                0.0,
-                egui::Stroke::new(1.5, BAR_EDGE),
-                egui::StrokeKind::Inside,
-            );
+        // Every edge first, then every fill, so walls that join show no
+        // seam where one runs into the other.
+        let rects: Vec<egui::Rect> = self
+            .flock
+            .bars
+            .iter()
+            .map(|bar| egui::Rect::from_two_pos(view.to_screen(bar.min), view.to_screen(bar.max)))
+            .collect();
+        for &rect in &rects {
+            painter.rect_filled(rect, 0.0, BAR_EDGE);
+        }
+        for &rect in &rects {
+            painter.rect_filled(rect.shrink(1.5), 0.0, BAR_FILL);
         }
     }
 
