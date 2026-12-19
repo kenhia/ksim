@@ -40,6 +40,8 @@ const SMALLEST_RANDOM_FLEET: f32 = 0.2;
 /// The largest fleet and the most rocks an untouched window plays with.
 const LAUNCH_FLEET: usize = 1500;
 const LAUNCH_ROCKS: usize = 12;
+/// How often a random battle among rooms or in a maze is drawn lopsided.
+const LOPSIDED_SHARE: f32 = 1.0 / 3.0;
 /// The most drifting rocks an asteroid flow starts with, besides its stream.
 const FLOW_DRIFTERS: usize = 4;
 /// The largest fleet that holds the display's frame rate on both machines.
@@ -91,11 +93,13 @@ enum Bars {
 }
 
 impl Bars {
-    const ALL: [Bars; 4] = [
+    const ALL: [Bars; 6] = [
         Bars::None,
         Bars::Laid(Layout::Bar),
         Bars::Laid(Layout::TwoBars),
         Bars::Laid(Layout::Pinwheel),
+        Bars::Laid(Layout::Rooms),
+        Bars::Laid(Layout::Maze),
     ];
 
     fn name(self) -> &'static str {
@@ -133,6 +137,9 @@ struct Setup {
     rocks: usize,
     /// A random choice is no barriers half the time, else any layout.
     bars: Option<Bars>,
+    /// Whether rooms and the maze are drawn lopsided, so that the two sides
+    /// get different ground. A random choice is lopsided one time in three.
+    lopsided: Option<bool>,
     /// Put a doctrine change into the battle in progress when the settings
     /// close, instead of waiting for the next battle.
     apply_now: bool,
@@ -149,13 +156,20 @@ impl Setup {
             kind: None,
             rocks: LAUNCH_ROCKS,
             bars: None,
+            lopsided: None,
             apply_now: false,
         }
     }
 
     /// One fixed battle at a given fleet size, for timing runs that have to
     /// be comparable from one day to the next.
-    fn reference(fleet: usize, rocks: usize, flow: bool, barriers: Option<Layout>) -> Setup {
+    fn reference(fleet: usize, field: Reference) -> Setup {
+        let Reference {
+            rocks,
+            flow,
+            barriers,
+            lopsided,
+        } = field;
         Setup {
             doctrine: [Some(Doctrine::SWARM), Some(Doctrine::PINCER)],
             formation: [Some(Formation::Wedge), Some(Formation::Squadrons)],
@@ -164,6 +178,7 @@ impl Setup {
             kind: Some(if flow { Rocks::Flow } else { Rocks::Drifting }),
             rocks,
             bars: Some(barriers.map_or(Bars::None, Bars::Laid)),
+            lopsided: Some(lopsided),
             apply_now: false,
         }
     }
@@ -207,6 +222,10 @@ impl Setup {
                 Bars::Laid(Layout::ALL[pick(9, Layout::ALL.len())])
             }
         });
+        // Only a drawn layout can be lopsided, so the battle never says it is
+        // when the ground is in fact even.
+        let lopsided = bars.layout().is_some_and(Layout::drawn)
+            && self.lopsided.unwrap_or_else(|| draw(10) < LOPSIDED_SHARE);
         Config {
             width: field[0],
             height: field[1],
@@ -216,6 +235,7 @@ impl Setup {
             rocks,
             flow: kind == Rocks::Flow,
             barriers: bars.layout(),
+            lopsided,
             seed,
         }
     }
@@ -268,6 +288,7 @@ pub struct Reference {
     pub rocks: usize,
     pub flow: bool,
     pub barriers: Option<Layout>,
+    pub lopsided: bool,
 }
 
 impl Default for Reference {
@@ -276,6 +297,7 @@ impl Default for Reference {
             rocks: 5,
             flow: false,
             barriers: None,
+            lopsided: false,
         }
     }
 }
@@ -308,9 +330,7 @@ impl FlockScene {
     /// then the largest a side can be.
     pub fn new(random: bool, fleet: Option<usize>, field: Reference) -> Self {
         let setup = match fleet {
-            Some(fleet) if !random => {
-                Setup::reference(fleet, field.rocks, field.flow, field.barriers)
-            }
+            Some(fleet) if !random => Setup::reference(fleet, field),
             Some(fleet) => Setup {
                 size: [fleet; 2],
                 ..Setup::launch()
@@ -462,10 +482,13 @@ impl FlockScene {
                 now[0] + now[1],
                 self.flock.rocks.len()
             ),
+            // Short, so the line fits the panel: the ground was drawn
+            // asymmetric, and this battle was not an even fight.
             format!(
-                "seed {} · {:.1} s",
+                "seed {} · {:.1} s{}",
                 self.seed,
-                self.decided.map_or(self.flock.time, |d| d.time)
+                self.decided.map_or(self.flock.time, |d| d.time),
+                if self.cfg.lopsided { " · uneven" } else { "" }
             ),
         ]
     }
@@ -567,6 +590,15 @@ impl Scene for FlockScene {
                 Bars::name,
                 used,
             );
+            let used = self.cfg.lopsided;
+            picker(
+                ui,
+                "lopsided",
+                &mut self.setup.lopsided,
+                &[false, true],
+                |lopsided| if lopsided { "Asymmetric" } else { "Symmetric" },
+                used,
+            );
         });
         ui.separator();
         ui.checkbox(&mut self.setup.apply_now, "apply now");
@@ -582,7 +614,9 @@ impl Scene for FlockScene {
              crossing the field and leaving, with at most {FLOW_DRIFTERS} drifting ones; \
              what breaks off the stream stays. Barriers are bars that stand still and \
              block shots. Rocks and barriers are chosen separately and ignore each \
-             other: a rock drifts straight through a bar."
+             other: a rock drifts straight through a bar. Rooms and the maze are drawn \
+             afresh each battle. Drawn asymmetric, the two sides get different \
+             ground; left to chance, that happens one battle in three."
         )));
         ui.separator();
         if ui.button("Reset stats").clicked() {
@@ -713,15 +747,19 @@ impl Scene for FlockScene {
         }
         // Over the rocks, so a wall stays readable while a rock drifts through.
         // Bars look built: a flat fill and straight edges.
-        for bar in &self.flock.bars {
-            let rect = egui::Rect::from_two_pos(view.to_screen(bar.min), view.to_screen(bar.max));
-            painter.rect_filled(rect, 0.0, BAR_FILL);
-            painter.rect_stroke(
-                rect,
-                0.0,
-                egui::Stroke::new(1.5, BAR_EDGE),
-                egui::StrokeKind::Inside,
-            );
+        // Every edge first, then every fill, so walls that join show no
+        // seam where one runs into the other.
+        let rects: Vec<egui::Rect> = self
+            .flock
+            .bars
+            .iter()
+            .map(|bar| egui::Rect::from_two_pos(view.to_screen(bar.min), view.to_screen(bar.max)))
+            .collect();
+        for &rect in &rects {
+            painter.rect_filled(rect, 0.0, BAR_EDGE);
+        }
+        for &rect in &rects {
+            painter.rect_filled(rect.shrink(1.5), 0.0, BAR_FILL);
         }
     }
 
@@ -856,6 +894,7 @@ mod tests {
             kind: Some(Rocks::Drifting),
             rocks: 6,
             bars: Some(Bars::None),
+            lopsided: Some(false),
             apply_now: false,
         }
     }
@@ -867,6 +906,7 @@ mod tests {
             random_sizes: true,
             kind: None,
             bars: None,
+            lopsided: None,
             ..fixed()
         }
     }
@@ -932,6 +972,42 @@ mod tests {
         assert!(battles.iter().any(|c| c.formation[0] != c.formation[1]));
     }
 
+    /// Left to chance, a battle among rooms or in a maze is lopsided one
+    /// time in three. A fixed layout never is, whatever the setting says,
+    /// and a setting that is not left to chance is kept.
+    #[test]
+    fn a_third_of_random_rooms_and_mazes_are_lopsided() {
+        let setup = all_random();
+        let (mut drawn, mut lopsided) = (0usize, 0usize);
+        for seed in 0..6000 {
+            let cfg = setup.resolve(seed, FIELD);
+            if cfg.barriers.is_some_and(Layout::drawn) {
+                drawn += 1;
+                lopsided += usize::from(cfg.lopsided);
+            } else {
+                assert!(!cfg.lopsided, "seed {seed}: {:?}", cfg.barriers);
+            }
+        }
+        let share = lopsided as f32 / drawn as f32;
+        assert!(
+            drawn > 1000 && (share - 1.0 / 3.0).abs() < 0.04,
+            "{lopsided} of {drawn}"
+        );
+
+        for (bars, asked, expected) in [
+            (Layout::Maze, true, true),
+            (Layout::Rooms, false, false),
+            (Layout::Pinwheel, true, false),
+        ] {
+            let setup = Setup {
+                bars: Some(Bars::Laid(bars)),
+                lopsided: Some(asked),
+                ..all_random()
+            };
+            assert!((0..50).all(|seed| setup.resolve(seed, FIELD).lopsided == expected));
+        }
+    }
+
     /// Rocks and barriers are drawn separately, and a random barriers draw is
     /// none half the time. So of every six battles one is open, two have
     /// rocks only, one has barriers only and two have both.
@@ -973,7 +1049,13 @@ mod tests {
             (Some(Layout::Pinwheel), 0, false)
         );
         assert_eq!(fixed().resolve(1, FIELD).barriers, None);
-        let mixed = Setup::reference(300, 3, true, Some(Layout::Bar)).resolve(1, FIELD);
+        let field = Reference {
+            rocks: 3,
+            flow: true,
+            barriers: Some(Layout::Bar),
+            lopsided: false,
+        };
+        let mixed = Setup::reference(300, field).resolve(1, FIELD);
         assert_eq!(
             (mixed.barriers, mixed.rocks, mixed.flow),
             (Some(Layout::Bar), 3, true)
@@ -1040,7 +1122,7 @@ mod tests {
         // A fleet size alone asks for the fixed battle used for timing.
         assert_eq!(
             FlockScene::new(false, Some(300), Reference::default()).setup,
-            Setup::reference(300, 5, false, None)
+            Setup::reference(300, Reference::default())
         );
         let both = FlockScene::new(true, Some(300), Reference::default()).setup;
         assert!(both.random_sizes && both.size == [300; 2]);

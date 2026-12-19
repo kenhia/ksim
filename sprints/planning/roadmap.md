@@ -9,17 +9,17 @@
   fleets, session stats), 003 (multithreaded step), 004 (settings flyout, the
   field fills the window), 005 (rocks bounce and break up), 006 (asteroid
   flow), 007 (static barriers), 008 (mixed fields), 009 (drones go round walls),
-  010 (after-battle tweaks, frame breakdown) and 011 (fleet caps) are done;
+  010 (after-battle tweaks, frame breakdown), 011 (fleet caps) and 012
+  (rooms, a maze, and routes round the walls) are done;
   see `sprints/`.
 
 ## Next
 
 - Decide the project's single home machine and deploy with `knarr` (after
   Ken's Christmas 2026 trip; until then there are two working clones).
-- Pathfinding for layouts with dead ends, then mazes and a room with doors
-  (korg 5507, proposal 5513). Sprint 009's way-round rule handles the three
-  open layouts without it.
-- Moving barriers: doors that open and close (korg 5508, proposal 5514).
+- Moving barriers: doors that open and close (korg 5508, proposal 5514). The
+  routes from sprint 012 already refill every other step, so a door only
+  has to change which cells are closed.
 - Balance: Phalanx loses to Pincer 0 of 16 and Skirmish wins little, so
   retreat and tight formation do not yet pay for themselves. `just matrix` is
   the tool for this.
@@ -29,6 +29,9 @@
 ## Later / Ideas
 
 - A second sim, to prove the shell is generic.
+- One rule for going round walls. The three fixed layouts still use sprint
+  009's way-round rule and rooms and the maze use routes; moving the fixed
+  layouts to routes would drop a rule but changes their battles.
 - Faster large fleets. The step in a crowded field is the limit (sprint
   010), and sprint 011 settled for caps: 6,000 a side holds the display
   rate, 20,000 is the most the slider offers. A field that grows with the

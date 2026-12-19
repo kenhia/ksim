@@ -95,8 +95,9 @@ every core.
   drawing and waiting.
 - `ksim --fleet N` plays one fixed battle at that size. Use it for timing, so
   figures stay comparable between sprints. `--flow` puts that battle in an
-  asteroid flow; `--barriers pinwheel` (or `bar`, `two-bars`) among barriers;
-  `--rocks N` sets its drifting rocks. The three combine.
+  asteroid flow; `--barriers pinwheel` (or `bar`, `two-bars`, `rooms`,
+  `maze`) among barriers, and `--lopsided` draws rooms or a maze asymmetric;
+  `--rocks N` sets its drifting rocks. These combine.
 - The dev profile is optimised (`opt-level = 2`) because an unoptimised
   simulation is unwatchable.
 
@@ -146,19 +147,32 @@ every core.
   loose ones so the pieces cannot crowd the stream out. `Lane::pick` turns
   the lane half way round half the time; that coin is what keeps a session
   fair to both sides, so do not drop it.
-- **Barriers are bars along the axes that never move** (`barrier.rs`). Every
-  layout is its own image under a half turn, which is what keeps it fair;
-  there is a test. Barriers may share a field with rocks and a flow, and the
-  two ignore each other: a rock drifts straight through a bar. Drones answer
-  to both, and bars push drones out after rocks do, so a drone pressed
-  between them ends up outside the bar (briefly inside the rock). In the
-  window the rocks and the barriers are separate pickers. Drones
-  have no pathfinding, only two cheap rules: one whose way is blocked heads
-  for just past the free end of the bar in the way (`Flock::way_round`),
-  and a fleet mopping up heads for a real surviving enemy, the `beacon`,
-  not the enemy centre. Both apply only among barriers, so battles without
-  them are untouched. A layout with dead ends (a maze, a room) will still
-  trap drones.
+- **Barriers are bars along the axes that never move** (`barrier.rs`). The
+  three fixed layouts, and an even draw of rooms or a maze, are their own
+  image under a half turn, which is what keeps them fair; there is a test.
+  Barriers may share a field with rocks and a flow, and the two ignore each
+  other: a rock drifts straight through a bar. Drones answer to both, and
+  bars push drones out after rocks do, so a drone pressed between them ends
+  up outside the bar (briefly inside the rock). In the
+  window the rocks and the barriers are separate pickers. Among the fixed
+  layouts drones have two cheap rules and no pathfinding: one whose way is
+  blocked heads for just past the free end of the bar in the way
+  (`Flock::way_round`), and a fleet mopping up heads for a real surviving
+  enemy, the `beacon`, not the enemy centre. Both apply only among barriers,
+  so battles without them are untouched.
+- **Rooms and the maze are drawn from the battle seed and have dead ends, so
+  they use routes** (`route.rs`). Each fleet has a map of the distance to its
+  nearest enemy over a grid of 16-unit cells, refilled in the serial part of
+  the step, one fleet every other step. A drone asks it only when a wall
+  crosses its line to where it wants to go (`Flock::detour`), so a clear
+  shot costs nothing. A draw never walls a fleet off; there is a test over
+  seeds and field sizes. A draw may be asymmetric (`Config.lopsided`), which
+  gives the two sides different ground on purpose: in the window that is one
+  random battle in three among rooms or in a maze, and the statistics say
+  "uneven". Fairness then holds over many draws, not within one battle.
+- **A wall pushes a drone out by the face nearest the drone**, never the
+  face nearest the point it is looking ahead to. For a fast drone and a thick
+  wall those differ, and the second pins it against the wall.
 - **Incremental builds are off** (`Cargo.toml`). On cleo the incremental
   cache was repeatedly left half-written and failed the link.
 - **The field is the size of the canvas, whatever the fleets.** A field that
