@@ -60,6 +60,21 @@ impl Formation {
             .find(|f| f.name().eq_ignore_ascii_case(name))
     }
 
+    /// How deep into the field the formation reaches from its own edge, as
+    /// a fraction of the width. `None` for the two that are centred on the
+    /// field and belong to no side of it.
+    pub(crate) fn depth(self) -> Option<f32> {
+        match self {
+            Formation::Block | Formation::Wall => Some(0.20),
+            Formation::Wedge => Some(0.32),
+            Formation::Column => Some(0.42),
+            Formation::Wings => Some(0.27),
+            Formation::Squadrons => Some(0.26),
+            Formation::Scatter => Some(0.45),
+            Formation::Ring | Formation::Core => None,
+        }
+    }
+
     /// Position and velocity for drone number `k` of `team` (0 = left, 1 = right).
     ///
     /// Most formations are described by `u`, the depth from the fleet's own

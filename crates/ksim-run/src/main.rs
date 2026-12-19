@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! ksim-run battle [--seed N] [--per-side N] [--na N] [--nb N] [--a NAME] [--b NAME]
-//!                 [--fa NAME] [--fb NAME] [--rocks N] [--flow 1] [--barriers NAME]
+//!                 [--fa NAME] [--fb NAME] [--rocks N] [--flow 1] [--barriers NAME] [--lopsided 1]
 //!                 [--size WxH]
 //! ksim-run matrix [--seeds N] [--per-side N] [--rocks N] [--size WxH]
 //! ksim-run underdog [--seeds N] [--small N] [--a NAME] [--b NAME]
@@ -22,6 +22,7 @@ usage: ksim-run <battle|matrix|bench> [options]
   battle   play one battle and print the result
            --seed N  --per-side N  --rocks N  --flow 1  --size WxH
            --barriers NAME       bars, with or without rocks and a flow
+           --lopsided 1          rooms or a maze drawn unevenly for the two sides
            --na N --nb N         fleet size for the left and right side
            --a NAME --b NAME     doctrine for the left and right side
            --fa NAME --fb NAME   formation for the left and right side
@@ -35,7 +36,7 @@ usage: ksim-run <battle|matrix|bench> [options]
 
 doctrines:  Swarm Phalanx Pincer Skirmish
 formations: Block Wall Wedge Column Wings Squadrons Scatter Ring Core
-barriers:   Bar Two-bars Pinwheel";
+barriers:   Bar Two-bars Pinwheel Rooms Maze";
 
 type Options = HashMap<String, String>;
 
@@ -66,6 +67,7 @@ fn base_config(options: &Options) -> Result<Config, String> {
         size: [number(options, "per-side", 700)?; 2],
         rocks: number(options, "rocks", 0)?,
         flow: number(options, "flow", 0u8)? != 0,
+        lopsided: number(options, "lopsided", 0u8)? != 0,
         seed: number(options, "seed", 1)?,
         ..Config::default()
     };
@@ -150,8 +152,12 @@ fn battle(options: &Options) -> Result<(), String> {
         cfg.height,
         cfg.rocks,
         match (cfg.barriers, cfg.flow) {
-            (Some(layout), true) => format!(" and a flow, barriers: {}", layout.name()),
-            (Some(layout), false) => format!(", barriers: {}", layout.name()),
+            (Some(layout), flow) => format!(
+                "{}, barriers: {}{}",
+                if flow { " and a flow" } else { "" },
+                layout.name(),
+                if cfg.lopsided { " (lopsided)" } else { "" }
+            ),
             (None, true) => " and a flow".to_string(),
             (None, false) => String::new(),
         },

@@ -26,12 +26,14 @@
 mod barrier;
 mod formation;
 mod rng;
+mod route;
 mod score;
 
 pub use barrier::{Bar, Layout};
 pub use formation::Formation;
 pub use rng::hash01;
 use rng::Rng;
+use route::Routes;
 pub use score::Tally;
 use std::f32::consts::TAU;
 
@@ -165,6 +167,10 @@ pub struct Config {
     /// drones answer to both, and rocks pass through bars as if they were not
     /// there.
     pub barriers: Option<Layout>,
+    /// Rooms and the maze are drawn from the seed. An even draw is its own
+    /// image under a half turn; a lopsided one is not, so its ground may suit
+    /// a side. The fixed layouts take no notice.
+    pub lopsided: bool,
     pub seed: u64,
 }
 
@@ -179,6 +185,7 @@ impl Default for Config {
             rocks: 0,
             flow: false,
             barriers: None,
+            lopsided: false,
             seed: 1,
         }
     }
@@ -357,6 +364,8 @@ pub struct Flock {
     pub rocks: Vec<Rock>,
     /// Barriers. They never move.
     pub bars: Vec<Bar>,
+    /// Routes round the walls, for the layouts that have dead ends.
+    routes: Option<Routes>,
     /// Living drones on each team.
     pub count: [usize; 2],
     /// Simulated seconds elapsed.
@@ -445,7 +454,10 @@ impl Flock {
             start: cfg.size,
             doctrine: cfg.doctrine,
             rocks: Vec::with_capacity(cfg.rocks),
-            bars: cfg.barriers.map_or(Vec::new(), |layout| layout.bars(w, h)),
+            bars: cfg.barriers.map_or(Vec::new(), |layout| {
+                layout.bars_for(w, h, cfg.seed, cfg.lopsided)
+            }),
+            routes: None,
             count: cfg.size,
             time: 0.0,
             shots: Vec::new(),
@@ -487,6 +499,12 @@ impl Flock {
             .filter(|&(team, k)| k < cfg.size[team as usize]);
         for (i, (team, k)) in order.enumerate() {
             let [x, y, vx, vy] = cfg.formation[team as usize].place(team, k, w, h, &mut rng);
+            let [x, y] = match cfg.barriers {
+                Some(Layout::Rooms) => {
+                    barrier::into_room(cfg.formation[team as usize], team, [x, y], w, h)
+                }
+                _ => [x, y],
+            };
             flock.team[i] = team;
             flock.wing[i] = if k % 2 == 1 { 1.0 } else { -1.0 };
             flock.px[i] = x;
@@ -496,6 +514,9 @@ impl Flock {
             flock.cooldown[i] = rng.f32() * COOLDOWN;
         }
 
+        if cfg.barriers.is_some_and(Layout::drawn) {
+            flock.routes = Some(Routes::new(w, h, &flock.bars));
+        }
         if cfg.flow {
             flock.start_flow();
         }
@@ -762,6 +783,19 @@ impl Flock {
             last_stand,
             beacon,
         };
+        // Routes are refreshed for one fleet at a time, each every fourth
+        // step: drones move a tenth of a cell in a step.
+        if let Some(mut routes) = self.routes.take() {
+            for t in 0..2 {
+                if self.step_no == 0 || self.step_no % 4 == 2 * t as u64 {
+                    let enemies = (0..n)
+                        .filter(|&i| self.alive[i] && self.team[i] as usize != t)
+                        .map(|i| [self.px[i], self.py[i]]);
+                    routes.fill(t, enemies, &self.bars);
+                }
+            }
+            self.routes = Some(routes);
+        }
         let mut acts = std::mem::take(&mut self.acts);
         self.decide(&mut acts, &frame);
 
@@ -1067,6 +1101,19 @@ impl Flock {
         pick.map(|(p, _)| p)
     }
 
+    /// Where a drone of `team` should head when it cannot fly straight from
+    /// `from` to `to`; `None` when it can. Among rooms or in a maze that is
+    /// the route to the nearest enemy, which need not be the one at `to`.
+    fn detour(&self, team: usize, from: [f32; 2], to: [f32; 2]) -> Option<[f32; 2]> {
+        match &self.routes {
+            None => self.way_round(from, to),
+            Some(routes) if self.bars.iter().any(|b| b.crosses(from, to)) => {
+                routes.toward(team, from, &self.bars)
+            }
+            Some(_) => None,
+        }
+    }
+
     /// What drone `i` does this step. Reads the world, changes nothing.
     fn act(&self, i: usize, frame: &Frame) -> Act {
         let (w, h) = (self.width, self.height);
@@ -1183,7 +1230,7 @@ impl Flock {
                         self.px[j] + self.vx[j] * LEAD,
                         self.py[j] + self.vy[j] * LEAD,
                     ];
-                    if let Some(p) = self.way_round([x, y], [self.px[j], self.py[j]]) {
+                    if let Some(p) = self.detour(t, [x, y], [self.px[j], self.py[j]]) {
                         aim = p;
                     }
                     let (tx, ty, _) = unit(aim[0] - x, aim[1] - y);
@@ -1211,7 +1258,7 @@ impl Flock {
                 if let (true, Some(p)) = (last_stand[e], beacon[e]) {
                     goal = p;
                 }
-                if let Some(p) = self.way_round([x, y], goal) {
+                if let Some(p) = self.detour(t, [x, y], goal) {
                     goal = p;
                 }
                 let (ox, oy, _) = unit(goal[0] - x, goal[1] - y);
@@ -1267,7 +1314,15 @@ impl Flock {
                     continue;
                 }
                 if dist == 0.0 {
-                    [ux, uy] = b.surface(ahead).1;
+                    // The point ahead is inside the wall. Push back towards
+                    // where the drone is, not out of the wall's nearest
+                    // face: for a fast drone and a thick wall that is the
+                    // far one, and the push would pin it against the wall.
+                    let here = b.nearest([x, y]);
+                    (ux, uy, _) = unit(x - here[0], y - here[1]);
+                    if ux == 0.0 && uy == 0.0 {
+                        [ux, uy] = b.surface([x, y]).1;
+                    }
                 }
                 let f = (BAR_MARGIN - dist) / BAR_MARGIN * 2.5;
                 sx += ux * f;
@@ -1937,7 +1992,7 @@ mod tests {
     /// exactly where they would have gone on a field without the bars.
     #[test]
     fn rocks_pass_through_bars_untouched() {
-        for layout in Layout::ALL {
+        for layout in Layout::FIXED {
             let cfg = Config {
                 size: [0; 2],
                 rocks: 8,
@@ -2059,7 +2114,7 @@ mod tests {
     /// find each other and fight it out.
     #[test]
     fn drones_stay_out_of_bars_and_still_fight_it_out() {
-        for layout in Layout::ALL {
+        for layout in Layout::FIXED {
             for (seed, formation) in [
                 (1, [Formation::Block, Formation::Block]),
                 (2, [Formation::Core, Formation::Ring]),
@@ -2119,7 +2174,7 @@ mod tests {
     /// one battle's ground may suit a side. Over many, neither comes out ahead.
     #[test]
     fn mirror_matches_among_barriers_favour_neither_side() {
-        for layout in Layout::ALL {
+        for layout in Layout::FIXED {
             let battles = 24;
             let mut wins = [0u32; 2];
             for seed in 0..battles {
@@ -2144,7 +2199,7 @@ mod tests {
     /// always touching one as they slide past; it must stay a small share.
     #[test]
     fn drones_do_not_pile_up_against_bars() {
-        for layout in Layout::ALL {
+        for layout in Layout::FIXED {
             let mut flock = Flock::new(&Config {
                 width: 1700.0,
                 height: 1000.0,
@@ -2227,7 +2282,7 @@ mod tests {
     /// may be touching a wall at any time.
     #[test]
     fn battles_among_barriers_never_stall() {
-        for layout in Layout::ALL {
+        for layout in Layout::FIXED {
             for (sizes, rocks) in [([1200, 1200], 0), ([1200, 240], 0), ([1000, 1000], 8)] {
                 let (mut longest, mut stuck, mut steps) = (0.0f32, 0.0f32, 0u32);
                 for seed in 0..6u64 {

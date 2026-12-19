@@ -4,7 +4,7 @@
 //! [`scene::Scene`] supplies everything specific to one simulation.
 //!
 //! ```text
-//! ksim [--fleet N] [--rocks N] [--flow] [--barriers NAME] [--speed 1|2|4|8] [--settings] [--wait] [--no-stats] [--no-graph]
+//! ksim [--fleet N] [--rocks N] [--flow] [--barriers NAME] [--lopsided] [--speed 1|2|4|8] [--settings] [--wait] [--no-stats] [--no-graph]
 //!      [--exit-after SECONDS] [--screenshot FILE.png [--at SECONDS]]
 //! ```
 //!
@@ -62,6 +62,8 @@ struct Options {
     flow: bool,
     /// With `--fleet`, play the fixed battle among these barriers.
     barriers: Option<ksim_flock::Layout>,
+    /// With `--fleet`, draw rooms or a maze lopsided.
+    lopsided: bool,
     /// Open the settings in a run that would otherwise skip them.
     settings: bool,
     /// Keep the ten second wait in a run that would otherwise skip it.
@@ -101,6 +103,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--at" => options.screenshot_at = seconds(value()?)?,
             "--random" => options.random = true,
             "--flow" => options.flow = true,
+            "--lopsided" => options.lopsided = true,
             "--rocks" => {
                 let v = value()?;
                 let rocks = v
@@ -110,8 +113,9 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             }
             "--barriers" => {
                 let v = value()?;
-                let layout = ksim_flock::Layout::from_name(v)
-                    .ok_or_else(|| format!("`--barriers {v}` is not bar, two-bars or pinwheel"))?;
+                let layout = ksim_flock::Layout::from_name(v).ok_or_else(|| {
+                    format!("`--barriers {v}` is not bar, two-bars, pinwheel, rooms or maze")
+                })?;
                 options.barriers = Some(layout);
             }
             "--settings" => options.settings = true,
@@ -488,7 +492,7 @@ fn main() -> ExitCode {
     let options = match parse_options(&args) {
         Ok(options) => options,
         Err(message) => {
-            eprintln!("error: {message}\nusage: ksim [--fleet N] [--rocks N] [--flow] [--barriers NAME] [--speed N] [--settings] [--no-stats] [--no-graph] [--exit-after SECONDS] [--screenshot FILE.png [--at SECONDS]]");
+            eprintln!("error: {message}\nusage: ksim [--fleet N] [--rocks N] [--flow] [--barriers NAME] [--lopsided] [--speed N] [--settings] [--no-stats] [--no-graph] [--exit-after SECONDS] [--screenshot FILE.png [--at SECONDS]]");
             return ExitCode::FAILURE;
         }
     };
@@ -503,6 +507,7 @@ fn main() -> ExitCode {
         rocks: options.rocks.unwrap_or(5),
         flow: options.flow,
         barriers: options.barriers,
+        lopsided: options.lopsided,
     };
     let result = eframe::run_native(
         "ksim",

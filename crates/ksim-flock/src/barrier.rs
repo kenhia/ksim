@@ -1,7 +1,21 @@
 //! Barriers: straight bars that stand still, are solid and block shots.
 //!
-//! Every layout is its own image under a half turn of the field. A half turn
-//! swaps the two sides, so no layout gives one of them the better ground.
+//! The three fixed layouts are each their own image under a half turn of the
+//! field. A half turn swaps the two sides, so none of them gives one side the
+//! better ground. Rooms and the maze are drawn from the battle seed, and may
+//! be drawn lopsided: then one battle's ground can suit a side, and it is the
+//! draw, which favours neither, that keeps a run of battles even.
+
+use crate::formation::Formation;
+use crate::rng::Rng;
+
+/// How far a wall that meets the edge of the field runs on past it. Drones
+/// are not held to the field, so a wall that stopped at the edge could be
+/// flown round.
+const PAST_THE_EDGE: f32 = 400.0;
+/// The share of the maze's spare walls that are built. The rest are left
+/// out, so there is more than one way through.
+const MAZE_WALLS: f32 = 0.9;
 
 /// A fixed arrangement of bars.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,16 +26,36 @@ pub enum Layout {
     TwoBars,
     /// Two L shapes turned about the centre.
     Pinwheel,
+    /// A walled room round each fleet's start, with two doorways.
+    Rooms,
+    /// Walls on a coarse grid, with wide corridors between them.
+    Maze,
 }
 
 impl Layout {
-    pub const ALL: [Layout; 3] = [Layout::Bar, Layout::TwoBars, Layout::Pinwheel];
+    pub const ALL: [Layout; 5] = [
+        Layout::Bar,
+        Layout::TwoBars,
+        Layout::Pinwheel,
+        Layout::Rooms,
+        Layout::Maze,
+    ];
+    /// The layouts that are the same in every battle.
+    pub const FIXED: [Layout; 3] = [Layout::Bar, Layout::TwoBars, Layout::Pinwheel];
+
+    /// Whether the layout is drawn from the battle seed. Such a layout has
+    /// dead ends, so drones among it are given routes.
+    pub fn drawn(self) -> bool {
+        matches!(self, Layout::Rooms | Layout::Maze)
+    }
 
     pub fn name(self) -> &'static str {
         match self {
             Layout::Bar => "Bar",
             Layout::TwoBars => "Two bars",
             Layout::Pinwheel => "Pinwheel",
+            Layout::Rooms => "Rooms",
+            Layout::Maze => "Maze",
         }
     }
 
@@ -38,10 +72,15 @@ impl Layout {
             .find(|l| plain(l.name()) == plain(name))
     }
 
-    /// The bars of this layout on a field of the given size.
+    /// The bars of a fixed layout, or the even draw of another for seed 0.
     pub fn bars(self, w: f32, h: f32) -> Vec<Bar> {
-        // Thick enough to read as a wall on any field.
-        let t = (0.04 * w.min(h)).max(12.0);
+        self.bars_for(w, h, 0, false)
+    }
+
+    /// The bars of this layout on a field of the given size. `seed` and
+    /// `lopsided` only matter to the layouts that are drawn.
+    pub fn bars_for(self, w: f32, h: f32, seed: u64, lopsided: bool) -> Vec<Bar> {
+        let t = thickness(w, h);
         let turned = |b: [f32; 4]| [w - b[2], h - b[3], w - b[0], h - b[1]];
         let rects: Vec<[f32; 4]> = match self {
             Layout::Bar => vec![[w / 2.0 - t / 2.0, 0.3 * h, w / 2.0 + t / 2.0, 0.7 * h]],
@@ -54,6 +93,8 @@ impl Layout {
                 let down = [0.625 * w - t, 0.21 * h, 0.625 * w, 0.555 * h];
                 vec![top, down, turned(down), turned(top)]
             }
+            Layout::Rooms => rooms(w, h, t, seed, lopsided),
+            Layout::Maze => maze(w, h, t, seed, lopsided),
         };
         let mut bars: Vec<Bar> = rects
             .iter()
@@ -63,15 +104,273 @@ impl Layout {
                 open: [true; 2],
             })
             .collect();
-        // An end that runs into another bar is a corner, not a way round.
+        // An end that runs into another bar is a corner, not a way round,
+        // and neither is one that runs off the field.
         for i in 0..bars.len() {
             for end in 0..2 {
                 let p = bars[i].end(end);
-                bars[i].open[end] = !(0..bars.len()).any(|j| j != i && bars[j].holds(p, 0.5));
+                let on_field = p[0] > 0.0 && p[0] < w && p[1] > 0.0 && p[1] < h;
+                bars[i].open[end] =
+                    on_field && !(0..bars.len()).any(|j| j != i && bars[j].holds(p, 0.5));
             }
         }
         bars
     }
+}
+
+/// How thick a bar is: enough to read as a wall on any field.
+fn thickness(w: f32, h: f32) -> f32 {
+    (0.04 * w.min(h)).max(12.0)
+}
+
+/// Move a drone's starting place into its fleet's room. The formation keeps
+/// its shape and is drawn in to fit between the walls. The two formations
+/// that are centred on the field are left where they are.
+pub(crate) fn into_room(formation: Formation, team: u8, p: [f32; 2], w: f32, h: f32) -> [f32; 2] {
+    let Some(depth) = formation.depth() else {
+        return p;
+    };
+    let (plan, clear) = (RoomPlan::new(w, h), thickness(w, h) / 2.0 + 8.0);
+    let across = ((plan.front - clear) / (depth * w)).min(1.0);
+    let down = ((plan.bottom - plan.top) / 2.0 - clear) / (0.47 * h);
+    let x = if team == 1 {
+        w - (w - p[0]) * across
+    } else {
+        p[0] * across
+    };
+    [x, h / 2.0 + (p[1] - h / 2.0) * down.min(1.0)]
+}
+
+/// The seed of a layout's draw: the battle seed, kept apart from every other
+/// use of it.
+fn layout_rng(seed: u64) -> Rng {
+    Rng::new(seed ^ 0x4C41_594F_5554_5F31)
+}
+
+/// Where a room stands: the wall across its front, its top and bottom walls,
+/// and how wide a doorway is. Given for the left room; the right one is the
+/// half turn.
+#[derive(Clone, Copy)]
+pub(crate) struct RoomPlan {
+    pub front: f32,
+    pub top: f32,
+    pub bottom: f32,
+    pub door: f32,
+}
+
+impl RoomPlan {
+    pub(crate) fn new(w: f32, h: f32) -> RoomPlan {
+        let top = (0.14 * h).max(100.0).min(0.25 * h);
+        RoomPlan {
+            front: 0.32 * w,
+            top,
+            bottom: h - top,
+            door: (0.16 * h).max(80.0),
+        }
+    }
+}
+
+/// A room round each fleet's start. Each has two doorways, drawn from four
+/// places: high or low in the front wall, or in the top or bottom wall, which
+/// lead out sideways and leave the fleet to find its way round.
+fn rooms(w: f32, h: f32, t: f32, seed: u64, lopsided: bool) -> Vec<[f32; 4]> {
+    let plan = RoomPlan::new(w, h);
+    let mut rng = layout_rng(seed);
+    let room = |rng: &mut Rng| -> Vec<[f32; 4]> {
+        let RoomPlan {
+            front,
+            top,
+            bottom,
+            door,
+        } = plan;
+        // Two different places out of the four.
+        let first = (rng.next_u64() % 4) as usize;
+        let second = (first + 1 + (rng.next_u64() % 3) as usize) % 4;
+        let has = |place: usize| first == place || second == place;
+        let mut between = |lo: f32, hi: f32| lo + rng.f32() * (hi - lo).max(0.0);
+        let mut rects = Vec::new();
+        // Top and bottom walls run from off the field to the front wall.
+        for (place, y) in [(2, top), (3, bottom)] {
+            let (x0, x1) = (-PAST_THE_EDGE, front + t / 2.0);
+            if has(place) {
+                let gap = between(0.06 * w, front - t - door - 0.02 * w);
+                rects.push([x0, y - t / 2.0, gap, y + t / 2.0]);
+                rects.push([gap + door, y - t / 2.0, x1, y + t / 2.0]);
+            } else {
+                rects.push([x0, y - t / 2.0, x1, y + t / 2.0]);
+            }
+        }
+        // The front wall, in up to three pieces.
+        let mut from = top - t / 2.0;
+        let places = [
+            (0, top + t + 10.0, h / 2.0 - door - 10.0),
+            (1, h / 2.0 + 10.0, bottom - t - door - 10.0),
+        ];
+        for (place, lo, hi) in places {
+            if has(place) {
+                let gap = between(lo, hi);
+                rects.push([front - t / 2.0, from, front + t / 2.0, gap]);
+                from = gap + door;
+            }
+        }
+        rects.push([front - t / 2.0, from, front + t / 2.0, bottom + t / 2.0]);
+        rects
+    };
+    let turned = |b: &[f32; 4]| [w - b[2], h - b[3], w - b[0], h - b[1]];
+    let left = room(&mut rng);
+    let right = if lopsided {
+        room(&mut rng)
+    } else {
+        left.clone()
+    };
+    left.iter()
+        .copied()
+        .chain(right.iter().map(turned))
+        .collect()
+}
+
+/// The number of maze cells across and down a field: cells of about 210, so
+/// a corridor takes a fleet.
+pub(crate) fn maze_cells(w: f32, h: f32) -> (usize, usize) {
+    let across = ((w / 210.0).round() as usize).clamp(4, 9);
+    let down = ((h / 210.0).round() as usize).clamp(3, 6);
+    (across, down)
+}
+
+/// Walls on the lines of a coarse grid.
+///
+/// Every cell can be reached from every other: walls are only put where the
+/// two cells they part are already joined some other way. The first and last
+/// columns, where the fleets start, have no walls across them.
+fn maze(w: f32, h: f32, t: f32, seed: u64, lopsided: bool) -> Vec<[f32; 4]> {
+    let (cols, rows) = maze_cells(w, h);
+    let mut rng = layout_rng(seed);
+    // An edge parts two cells. Upright edges come first: edge (c, r) stands
+    // between columns c and c + 1 in row r. Then the level ones: edge (c, r)
+    // lies between rows r and r + 1 in column c.
+    let uprights = (cols - 1) * rows;
+    let levels = cols * (rows - 1);
+    let cells = |e: usize| -> (usize, usize) {
+        if e < uprights {
+            let (c, r) = (e % (cols - 1), e / (cols - 1));
+            (r * cols + c, r * cols + c + 1)
+        } else {
+            let (c, r) = ((e - uprights) % cols, (e - uprights) / cols);
+            (r * cols + c, (r + 1) * cols + c)
+        }
+    };
+    // The same edge after a half turn of the field.
+    let twin = |e: usize| -> usize {
+        if e < uprights {
+            let (c, r) = (e % (cols - 1), e / (cols - 1));
+            (rows - 1 - r) * (cols - 1) + (cols - 2 - c)
+        } else {
+            let (c, r) = ((e - uprights) % cols, (e - uprights) / cols);
+            uprights + (rows - 2 - r) * cols + (cols - 1 - c)
+        }
+    };
+    let mut group: Vec<usize> = (0..cols * rows).collect();
+    fn find(group: &mut [usize], mut a: usize) -> usize {
+        while group[a] != a {
+            group[a] = group[group[a]];
+            a = group[a];
+        }
+        a
+    }
+    let join = |group: &mut Vec<usize>, e: usize| -> bool {
+        let (a, b) = cells(e);
+        let (a, b) = (find(group, a), find(group, b));
+        group[a.max(b)] = a.min(b);
+        a != b
+    };
+    // The fleets' own columns stay open from top to bottom.
+    let mut order = Vec::new();
+    for e in 0..uprights + levels {
+        let own_column =
+            e >= uprights && matches!((e - uprights) % cols, c if c == 0 || c == cols - 1);
+        if own_column {
+            join(&mut group, e);
+        } else if lopsided || e <= twin(e) {
+            order.push(e);
+        }
+    }
+    for i in (1..order.len()).rev() {
+        order.swap(i, (rng.next_u64() % (i as u64 + 1)) as usize);
+    }
+    let mut wall = vec![false; uprights + levels];
+    for e in order {
+        // An even draw decides an edge and its twin together.
+        let pair = if lopsided || twin(e) == e {
+            vec![e]
+        } else {
+            vec![e, twin(e)]
+        };
+        let mut joined = false;
+        for &p in &pair {
+            joined |= join(&mut group, p);
+        }
+        let build = rng.f32() < MAZE_WALLS;
+        if !joined && build {
+            for p in pair {
+                wall[p] = true;
+            }
+        }
+    }
+
+    // Walls in a line become one bar. Each runs half a thickness past its
+    // ends so corners close, and off the field where it meets the edge.
+    let (cw, ch) = (w / cols as f32, h / rows as f32);
+    let reach = |k: usize, of: usize, size: f32| -> f32 {
+        if k == 0 {
+            -PAST_THE_EDGE
+        } else if k == of {
+            size * of as f32 + PAST_THE_EDGE
+        } else {
+            size * k as f32
+        }
+    };
+    let mut rects = Vec::new();
+    for c in 0..cols - 1 {
+        let x = cw * (c + 1) as f32;
+        let mut r = 0;
+        while r < rows {
+            if !wall[r * (cols - 1) + c] {
+                r += 1;
+                continue;
+            }
+            let start = r;
+            while r < rows && wall[r * (cols - 1) + c] {
+                r += 1;
+            }
+            rects.push([
+                x - t / 2.0,
+                reach(start, rows, ch) - t / 2.0,
+                x + t / 2.0,
+                reach(r, rows, ch) + t / 2.0,
+            ]);
+        }
+    }
+    for r in 0..rows - 1 {
+        let y = ch * (r + 1) as f32;
+        let mut c = 0;
+        while c < cols {
+            if !wall[uprights + r * cols + c] {
+                c += 1;
+                continue;
+            }
+            let start = c;
+            while c < cols && wall[uprights + r * cols + c] {
+                c += 1;
+            }
+            rects.push([
+                reach(start, cols, cw) - t / 2.0,
+                y - t / 2.0,
+                reach(c, cols, cw) + t / 2.0,
+                y + t / 2.0,
+            ]);
+        }
+    }
+    rects
 }
 
 /// One bar: a rectangle with its sides along the axes.
@@ -160,7 +459,7 @@ mod tests {
     #[test]
     fn every_layout_is_its_own_half_turn_and_stays_clear_of_the_edges() {
         for (w, h) in [(640.0, 480.0), (1700.0, 1000.0), (936.0, 1018.0)] {
-            for layout in Layout::ALL {
+            for layout in Layout::FIXED {
                 let bars = layout.bars(w, h);
                 assert!(!bars.is_empty());
                 for b in &bars {
@@ -217,6 +516,7 @@ mod tests {
         }
         assert_eq!(Layout::from_name("two-bars"), Some(Layout::TwoBars));
         assert_eq!(Layout::from_name("PINWHEEL"), Some(Layout::Pinwheel));
-        assert_eq!(Layout::from_name("maze"), None);
+        assert_eq!(Layout::from_name("maze"), Some(Layout::Maze));
+        assert_eq!(Layout::from_name("moat"), None);
     }
 }
