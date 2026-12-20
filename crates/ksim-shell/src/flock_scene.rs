@@ -4,8 +4,8 @@ use crate::darts::Dart;
 use crate::scene::{Hud, Scene, View};
 use eframe::egui::{self, Color32};
 use ksim_flock::{
-    hash01, Break, Config, Death, Doctrine, Flock, Formation, Layout, Outcome, Shot, Tally, DT,
-    MAX_ROCKS, TIME_LIMIT,
+    hash01, Bar, Break, Config, Death, Doctrine, Flock, Formation, Layout, Outcome, Phase, Shot,
+    Tally, DT, MAX_ROCKS, TIME_LIMIT,
 };
 use std::f32::consts::TAU;
 
@@ -42,6 +42,10 @@ const LAUNCH_FLEET: usize = 1500;
 const LAUNCH_ROCKS: usize = 12;
 /// How often a random battle among rooms or in a maze is drawn lopsided.
 const LOPSIDED_SHARE: f32 = 1.0 / 3.0;
+/// How often a random battle among rooms or in a maze has doors.
+const DOORS_SHARE: f32 = 0.5;
+const DOOR_FILL: Color32 = Color32::from_rgb(122, 96, 58);
+const DOOR_EDGE: Color32 = Color32::from_rgb(214, 172, 96);
 /// The most drifting rocks an asteroid flow starts with, besides its stream.
 const FLOW_DRIFTERS: usize = 4;
 /// The largest fleet that holds the display's frame rate on both machines.
@@ -140,6 +144,9 @@ struct Setup {
     /// Whether rooms and the maze are drawn lopsided, so that the two sides
     /// get different ground. A random choice is lopsided one time in three.
     lopsided: Option<bool>,
+    /// Whether rooms and the maze have doors that open and shut. A random
+    /// choice has them half the time.
+    doors: Option<bool>,
     /// Put a doctrine change into the battle in progress when the settings
     /// close, instead of waiting for the next battle.
     apply_now: bool,
@@ -157,6 +164,7 @@ impl Setup {
             rocks: LAUNCH_ROCKS,
             bars: None,
             lopsided: None,
+            doors: None,
             apply_now: false,
         }
     }
@@ -169,6 +177,7 @@ impl Setup {
             flow,
             barriers,
             lopsided,
+            doors,
         } = field;
         Setup {
             doctrine: [Some(Doctrine::SWARM), Some(Doctrine::PINCER)],
@@ -179,6 +188,7 @@ impl Setup {
             rocks,
             bars: Some(barriers.map_or(Bars::None, Bars::Laid)),
             lopsided: Some(lopsided),
+            doors: Some(doors),
             apply_now: false,
         }
     }
@@ -226,6 +236,9 @@ impl Setup {
         // when the ground is in fact even.
         let lopsided = bars.layout().is_some_and(Layout::drawn)
             && self.lopsided.unwrap_or_else(|| draw(10) < LOPSIDED_SHARE);
+        // And only a drawn layout has doorways to put doors in.
+        let doors = bars.layout().is_some_and(Layout::drawn)
+            && self.doors.unwrap_or_else(|| draw(11) < DOORS_SHARE);
         Config {
             width: field[0],
             height: field[1],
@@ -236,6 +249,7 @@ impl Setup {
             flow: kind == Rocks::Flow,
             barriers: bars.layout(),
             lopsided,
+            doors,
             seed,
         }
     }
@@ -289,6 +303,7 @@ pub struct Reference {
     pub flow: bool,
     pub barriers: Option<Layout>,
     pub lopsided: bool,
+    pub doors: bool,
 }
 
 impl Default for Reference {
@@ -298,6 +313,7 @@ impl Default for Reference {
             flow: false,
             barriers: None,
             lopsided: false,
+            doors: false,
         }
     }
 }
@@ -599,6 +615,15 @@ impl Scene for FlockScene {
                 |lopsided| if lopsided { "Asymmetric" } else { "Symmetric" },
                 used,
             );
+            let used = self.cfg.doors;
+            picker(
+                ui,
+                "doors",
+                &mut self.setup.doors,
+                &[false, true],
+                |doors| if doors { "Doors" } else { "No doors" },
+                used,
+            );
         });
         ui.separator();
         ui.checkbox(&mut self.setup.apply_now, "apply now");
@@ -616,7 +641,11 @@ impl Scene for FlockScene {
              block shots. Rocks and barriers are chosen separately and ignore each \
              other: a rock drifts straight through a bar. Rooms and the maze are drawn \
              afresh each battle. Drawn asymmetric, the two sides get different \
-             ground; left to chance, that happens one battle in three."
+             ground; left to chance, that happens one battle in three. With doors, \
+             every doorway of the rooms and some ways through the maze have a door. \
+             All the doors of a battle open and shut together, on a timer set by the \
+             seed; they flash for a second before they move, and a fleet shut off \
+             from its enemy gathers at the door on its way."
         )));
         ui.separator();
         if ui.button("Reset stats").clicked() {
@@ -749,17 +778,41 @@ impl Scene for FlockScene {
         // Bars look built: a flat fill and straight edges.
         // Every edge first, then every fill, so walls that join show no
         // seam where one runs into the other.
-        let rects: Vec<egui::Rect> = self
-            .flock
-            .bars
-            .iter()
-            .map(|bar| egui::Rect::from_two_pos(view.to_screen(bar.min), view.to_screen(bar.max)))
-            .collect();
+        let on_screen =
+            |bar: &Bar| egui::Rect::from_two_pos(view.to_screen(bar.min), view.to_screen(bar.max));
+        let rects: Vec<egui::Rect> = self.flock.walls().iter().map(on_screen).collect();
         for &rect in &rects {
             painter.rect_filled(rect, 0.0, BAR_EDGE);
         }
         for &rect in &rects {
             painter.rect_filled(rect.shrink(1.5), 0.0, BAR_FILL);
+        }
+        // Doors, over the walls they slide out of. An open doorway that has
+        // a door is marked with a faint outline, and in the second before
+        // the doors move they flash: the outline when they are about to
+        // shut, the door itself when it is about to open.
+        if let (Some(doors), Some((phase, warning))) = (&self.flock.doors, self.flock.door_phase())
+        {
+            let lit = warning && ((self.flock.time * 6.0) as u32).is_multiple_of(2);
+            if phase == Phase::Open {
+                let stroke = if lit {
+                    egui::Stroke::new(2.0, DOOR_EDGE)
+                } else {
+                    egui::Stroke::new(1.0, rgba(DOOR_EDGE, 0.35))
+                };
+                for door in &doors.doors {
+                    let rect = egui::Rect::from_two_pos(
+                        view.to_screen(door.min),
+                        view.to_screen(door.max),
+                    );
+                    painter.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Inside);
+                }
+            }
+            for rect in self.flock.door_bars().iter().map(on_screen) {
+                painter.rect_filled(rect, 0.0, DOOR_EDGE);
+                let fill = if lit { DOOR_EDGE } else { DOOR_FILL };
+                painter.rect_filled(rect.shrink(1.5), 0.0, fill);
+            }
         }
     }
 
@@ -895,6 +948,7 @@ mod tests {
             rocks: 6,
             bars: Some(Bars::None),
             lopsided: Some(false),
+            doors: Some(false),
             apply_now: false,
         }
     }
@@ -907,6 +961,7 @@ mod tests {
             kind: None,
             bars: None,
             lopsided: None,
+            doors: None,
             ..fixed()
         }
     }
@@ -970,6 +1025,34 @@ mod tests {
         // The two sides draw separately: they must not always match.
         assert!(battles.iter().any(|c| c.doctrine[0] != c.doctrine[1]));
         assert!(battles.iter().any(|c| c.formation[0] != c.formation[1]));
+    }
+
+    /// Left to chance, half the battles among rooms or in a maze have doors,
+    /// and no other battle ever does.
+    #[test]
+    fn half_of_random_rooms_and_mazes_have_doors() {
+        let setup = all_random();
+        let (mut drawn, mut doors) = (0usize, 0usize);
+        for seed in 0..3000 {
+            let cfg = setup.resolve(seed, FIELD);
+            if cfg.barriers.is_some_and(Layout::drawn) {
+                drawn += 1;
+                doors += usize::from(cfg.doors);
+            } else {
+                assert!(!cfg.doors, "seed {seed}: {:?}", cfg.barriers);
+            }
+        }
+        let share = doors as f32 / drawn as f32;
+        assert!(
+            drawn > 400 && (share - 0.5).abs() < 0.06,
+            "{doors} of {drawn}"
+        );
+        let asked = Setup {
+            bars: Some(Bars::Laid(Layout::Pinwheel)),
+            doors: Some(true),
+            ..fixed()
+        };
+        assert!(!asked.resolve(1, FIELD).doors);
     }
 
     /// Left to chance, a battle among rooms or in a maze is lopsided one
@@ -1054,6 +1137,7 @@ mod tests {
             flow: true,
             barriers: Some(Layout::Bar),
             lopsided: false,
+            doors: false,
         };
         let mixed = Setup::reference(300, field).resolve(1, FIELD);
         assert_eq!(

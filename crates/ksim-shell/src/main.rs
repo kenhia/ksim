@@ -4,7 +4,7 @@
 //! [`scene::Scene`] supplies everything specific to one simulation.
 //!
 //! ```text
-//! ksim [--fleet N] [--rocks N] [--flow] [--barriers NAME] [--lopsided] [--speed 1|2|4|8] [--settings] [--wait] [--no-stats] [--no-graph]
+//! ksim [--fleet N] [--rocks N] [--flow] [--barriers NAME] [--lopsided] [--doors] [--speed 1|2|4|8] [--settings] [--wait] [--no-stats] [--no-graph]
 //!      [--exit-after SECONDS] [--screenshot FILE.png [--at SECONDS]]
 //! ```
 //!
@@ -64,6 +64,8 @@ struct Options {
     barriers: Option<ksim_flock::Layout>,
     /// With `--fleet`, draw rooms or a maze lopsided.
     lopsided: bool,
+    /// With `--fleet`, give rooms or a maze doors that open and shut.
+    doors: bool,
     /// Open the settings in a run that would otherwise skip them.
     settings: bool,
     /// Keep the ten second wait in a run that would otherwise skip it.
@@ -104,6 +106,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--random" => options.random = true,
             "--flow" => options.flow = true,
             "--lopsided" => options.lopsided = true,
+            "--doors" => options.doors = true,
             "--rocks" => {
                 let v = value()?;
                 let rocks = v
@@ -492,7 +495,7 @@ fn main() -> ExitCode {
     let options = match parse_options(&args) {
         Ok(options) => options,
         Err(message) => {
-            eprintln!("error: {message}\nusage: ksim [--fleet N] [--rocks N] [--flow] [--barriers NAME] [--lopsided] [--speed N] [--settings] [--no-stats] [--no-graph] [--exit-after SECONDS] [--screenshot FILE.png [--at SECONDS]]");
+            eprintln!("error: {message}\nusage: ksim [--fleet N] [--rocks N] [--flow] [--barriers NAME] [--lopsided] [--doors] [--speed N] [--settings] [--no-stats] [--no-graph] [--exit-after SECONDS] [--screenshot FILE.png [--at SECONDS]]");
             return ExitCode::FAILURE;
         }
     };
@@ -508,6 +511,7 @@ fn main() -> ExitCode {
         flow: options.flow,
         barriers: options.barriers,
         lopsided: options.lopsided,
+        doors: options.doors,
     };
     let result = eframe::run_native(
         "ksim",

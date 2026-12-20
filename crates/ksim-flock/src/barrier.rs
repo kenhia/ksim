@@ -80,7 +80,33 @@ impl Layout {
     /// The bars of this layout on a field of the given size. `seed` and
     /// `lopsided` only matter to the layouts that are drawn.
     pub fn bars_for(self, w: f32, h: f32, seed: u64, lopsided: bool) -> Vec<Bar> {
+        self.plan(w, h, seed, lopsided).0
+    }
+
+    /// The doors of this layout, and the timer they share. Only the layouts
+    /// that are drawn have doors: among rooms every doorway has one, and in
+    /// a maze some of the ways between cells do.
+    pub fn doors_for(self, w: f32, h: f32, seed: u64, lopsided: bool) -> Option<Doors> {
+        let doors = self.plan(w, h, seed, lopsided).1;
+        if doors.is_empty() {
+            return None;
+        }
+        let mut rng = Rng::new(seed ^ 0x444F_4F52_5F54_494D);
+        let open_for = 540 + rng.next_u64() % 361;
+        let shut_for = 300 + rng.next_u64() % 181;
+        Some(Doors {
+            doors,
+            open_for,
+            shut_for,
+            // A battle starts with the doors open, and stays so a while.
+            offset: rng.next_u64() % (open_for / 2),
+        })
+    }
+
+    /// The walls and the doors of this layout.
+    fn plan(self, w: f32, h: f32, seed: u64, lopsided: bool) -> (Vec<Bar>, Vec<Door>) {
         let t = thickness(w, h);
+        let mut doors = Vec::new();
         let turned = |b: [f32; 4]| [w - b[2], h - b[3], w - b[0], h - b[1]];
         let rects: Vec<[f32; 4]> = match self {
             Layout::Bar => vec![[w / 2.0 - t / 2.0, 0.3 * h, w / 2.0 + t / 2.0, 0.7 * h]],
@@ -93,8 +119,8 @@ impl Layout {
                 let down = [0.625 * w - t, 0.21 * h, 0.625 * w, 0.555 * h];
                 vec![top, down, turned(down), turned(top)]
             }
-            Layout::Rooms => rooms(w, h, t, seed, lopsided),
-            Layout::Maze => maze(w, h, t, seed, lopsided),
+            Layout::Rooms => rooms(w, h, t, seed, lopsided, &mut doors),
+            Layout::Maze => maze(w, h, t, seed, lopsided, &mut doors),
         };
         let mut bars: Vec<Bar> = rects
             .iter()
@@ -114,7 +140,172 @@ impl Layout {
                     on_field && !(0..bars.len()).any(|j| j != i && bars[j].holds(p, 0.5));
             }
         }
-        bars
+        (bars, doors)
+    }
+}
+
+/// How many steps a door takes to slide shut or open: about a second.
+pub const SLIDE: u64 = 60;
+/// How many steps before it moves a door gives warning.
+pub const WARNING: u64 = 60;
+/// The share of a maze's open ways between cells that are given a door.
+const MAZE_DOORS: f32 = 0.35;
+
+/// A doorway with a door that slides across it out of one end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Door {
+    /// The doorway: the gap the door closes.
+    pub min: [f32; 2],
+    pub max: [f32; 2],
+    /// The axis the door slides along: 0 for x, 1 for y.
+    axis: usize,
+    /// Whether it slides out of the high end of the doorway.
+    from_high: bool,
+    /// How far the door runs on past the low and the high end of the doorway,
+    /// into the walls there, so no drone finds a seam between them.
+    lap: [f32; 2],
+}
+
+impl Door {
+    /// The same door after a half turn of the field.
+    fn turned(&self, w: f32, h: f32) -> Door {
+        Door {
+            min: [w - self.max[0], h - self.max[1]],
+            max: [w - self.min[0], h - self.min[1]],
+            axis: self.axis,
+            from_high: !self.from_high,
+            lap: [self.lap[1], self.lap[0]],
+        }
+    }
+
+    /// The door as a bar when it is `share` of the way shut, from 0 to 1.
+    pub fn bar(&self, share: f32) -> Option<Bar> {
+        if share <= 0.0 {
+            return None;
+        }
+        let a = self.axis;
+        let across = share.min(1.0) * (self.max[a] - self.min[a]);
+        let (mut min, mut max) = (self.min, self.max);
+        if self.from_high {
+            max[a] += self.lap[1];
+            min[a] = if share >= 1.0 {
+                min[a] - self.lap[0]
+            } else {
+                self.max[a] - across
+            };
+        } else {
+            min[a] -= self.lap[0];
+            max[a] = if share >= 1.0 {
+                max[a] + self.lap[1]
+            } else {
+                self.min[a] + across
+            };
+        }
+        Some(Bar {
+            min,
+            max,
+            open: [false; 2],
+        })
+    }
+
+    /// For a point inside the door when it is `share` of the way shut: the
+    /// nearest point beside the door, off whichever of its long faces is
+    /// nearer. `None` for a point the door does not cover.
+    pub(crate) fn put_out(&self, share: f32, p: [f32; 2]) -> Option<[f32; 2]> {
+        let bar = self.bar(share).filter(|b| b.holds(p, 0.0))?;
+        let c = 1 - self.axis;
+        let mut to = p;
+        to[c] = if p[c] - bar.min[c] < bar.max[c] - p[c] {
+            bar.min[c]
+        } else {
+            bar.max[c]
+        };
+        Some(to)
+    }
+}
+
+/// What the doors are doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Open,
+    Closing,
+    Shut,
+    Opening,
+}
+
+/// The doors of a layout. They share one timer, which is a function of the
+/// battle seed and the step number and of nothing that happens in the battle.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Doors {
+    pub doors: Vec<Door>,
+    /// Steps the doors stand open, and shut, between slides.
+    open_for: u64,
+    shut_for: u64,
+    /// How far into the round the battle starts.
+    offset: u64,
+}
+
+impl Doors {
+    /// The phase at a step, how many steps into it, and how many it lasts.
+    fn at(&self, step: u64) -> (Phase, u64, u64) {
+        let round = self.open_for + self.shut_for + 2 * SLIDE;
+        let mut at = (step + self.offset) % round;
+        for (phase, lasts) in [
+            (Phase::Open, self.open_for),
+            (Phase::Closing, SLIDE),
+            (Phase::Shut, self.shut_for),
+        ] {
+            if at < lasts {
+                return (phase, at, lasts);
+            }
+            at -= lasts;
+        }
+        (Phase::Opening, at, SLIDE)
+    }
+
+    /// How many steps the doors stand open and shut between slides, and the
+    /// step at which they first start to close.
+    pub fn timing(&self) -> (u64, u64, u64) {
+        (self.open_for, self.shut_for, self.open_for - self.offset)
+    }
+
+    pub fn phase(&self, step: u64) -> Phase {
+        self.at(step).0
+    }
+
+    /// How far shut the doors are at a step, from 0 to 1.
+    pub fn share(&self, step: u64) -> f32 {
+        let (phase, at, _) = self.at(step);
+        let slid = (at + 1) as f32 / SLIDE as f32;
+        match phase {
+            Phase::Open => 0.0,
+            Phase::Closing => slid,
+            Phase::Shut => 1.0,
+            Phase::Opening => 1.0 - slid,
+        }
+    }
+
+    /// Whether the doors are about to move: the time to show a warning.
+    pub fn about_to_move(&self, step: u64) -> bool {
+        let (phase, at, lasts) = self.at(step);
+        matches!(phase, Phase::Open | Phase::Shut) && lasts - at <= WARNING
+    }
+
+    /// Whether routes should take the doors for shut: from the moment they
+    /// start to close until the moment they start to open.
+    pub(crate) fn in_the_way(&self, step: u64) -> bool {
+        matches!(self.phase(step), Phase::Closing | Phase::Shut)
+    }
+
+    /// The doors as bars, as far shut as they are at a step.
+    pub(crate) fn bars(&self, step: u64) -> impl Iterator<Item = Bar> + '_ {
+        let share = self.share(step);
+        self.doors.iter().filter_map(move |d| d.bar(share))
+    }
+
+    /// The doors as bars when shut.
+    pub fn shut(&self) -> impl Iterator<Item = Bar> + '_ {
+        self.doors.iter().filter_map(|d| d.bar(1.0))
     }
 }
 
@@ -173,10 +364,17 @@ impl RoomPlan {
 /// A room round each fleet's start. Each has two doorways, drawn from four
 /// places: high or low in the front wall, or in the top or bottom wall, which
 /// lead out sideways and leave the fleet to find its way round.
-fn rooms(w: f32, h: f32, t: f32, seed: u64, lopsided: bool) -> Vec<[f32; 4]> {
+fn rooms(
+    w: f32,
+    h: f32,
+    t: f32,
+    seed: u64,
+    lopsided: bool,
+    doors: &mut Vec<Door>,
+) -> Vec<[f32; 4]> {
     let plan = RoomPlan::new(w, h);
     let mut rng = layout_rng(seed);
-    let room = |rng: &mut Rng| -> Vec<[f32; 4]> {
+    let room = |rng: &mut Rng| -> (Vec<[f32; 4]>, Vec<Door>) {
         let RoomPlan {
             front,
             top,
@@ -189,6 +387,7 @@ fn rooms(w: f32, h: f32, t: f32, seed: u64, lopsided: bool) -> Vec<[f32; 4]> {
         let has = |place: usize| first == place || second == place;
         let mut between = |lo: f32, hi: f32| lo + rng.f32() * (hi - lo).max(0.0);
         let mut rects = Vec::new();
+        let mut gaps = Vec::new();
         // Top and bottom walls run from off the field to the front wall.
         for (place, y) in [(2, top), (3, bottom)] {
             let (x0, x1) = (-PAST_THE_EDGE, front + t / 2.0);
@@ -196,6 +395,7 @@ fn rooms(w: f32, h: f32, t: f32, seed: u64, lopsided: bool) -> Vec<[f32; 4]> {
                 let gap = between(0.06 * w, front - t - door - 0.02 * w);
                 rects.push([x0, y - t / 2.0, gap, y + t / 2.0]);
                 rects.push([gap + door, y - t / 2.0, x1, y + t / 2.0]);
+                gaps.push(([gap, y - t / 2.0, gap + door, y + t / 2.0], 0));
             } else {
                 rects.push([x0, y - t / 2.0, x1, y + t / 2.0]);
             }
@@ -210,19 +410,47 @@ fn rooms(w: f32, h: f32, t: f32, seed: u64, lopsided: bool) -> Vec<[f32; 4]> {
             if has(place) {
                 let gap = between(lo, hi);
                 rects.push([front - t / 2.0, from, front + t / 2.0, gap]);
+                gaps.push(([front - t / 2.0, gap, front + t / 2.0, gap + door], 1));
                 from = gap + door;
             }
         }
         rects.push([front - t / 2.0, from, front + t / 2.0, bottom + t / 2.0]);
-        rects
+        // A door runs on into the wall at each end of its doorway, but
+        // never further than that piece of wall goes.
+        let doors = gaps
+            .into_iter()
+            .map(|(g, axis): ([f32; 4], usize)| {
+                let lap = [0, 1].map(|end| {
+                    let piece = rects.iter().find(|r| {
+                        let meets = if end == 0 {
+                            (r[axis + 2] - g[axis]).abs() < 0.01
+                        } else {
+                            (r[axis] - g[axis + 2]).abs() < 0.01
+                        };
+                        meets && (r[1 - axis] - g[1 - axis]).abs() < 0.01
+                    });
+                    piece.map_or(t / 2.0, |r| (r[axis + 2] - r[axis]).min(t))
+                });
+                Door {
+                    min: [g[0], g[1]],
+                    max: [g[2], g[3]],
+                    axis,
+                    from_high: false,
+                    lap,
+                }
+            })
+            .collect();
+        (rects, doors)
     };
     let turned = |b: &[f32; 4]| [w - b[2], h - b[3], w - b[0], h - b[1]];
-    let left = room(&mut rng);
-    let right = if lopsided {
+    let (left, left_doors) = room(&mut rng);
+    let (right, right_doors) = if lopsided {
         room(&mut rng)
     } else {
-        left.clone()
+        (left.clone(), left_doors.clone())
     };
+    doors.extend(left_doors.iter().copied());
+    doors.extend(right_doors.iter().map(|d| d.turned(w, h)));
     left.iter()
         .copied()
         .chain(right.iter().map(turned))
@@ -242,7 +470,7 @@ pub(crate) fn maze_cells(w: f32, h: f32) -> (usize, usize) {
 /// Every cell can be reached from every other: walls are only put where the
 /// two cells they part are already joined some other way. The first and last
 /// columns, where the fleets start, have no walls across them.
-fn maze(w: f32, h: f32, t: f32, seed: u64, lopsided: bool) -> Vec<[f32; 4]> {
+fn maze(w: f32, h: f32, t: f32, seed: u64, lopsided: bool, doors: &mut Vec<Door>) -> Vec<[f32; 4]> {
     let (cols, rows) = maze_cells(w, h);
     let mut rng = layout_rng(seed);
     // An edge parts two cells. Upright edges come first: edge (c, r) stands
@@ -284,11 +512,11 @@ fn maze(w: f32, h: f32, t: f32, seed: u64, lopsided: bool) -> Vec<[f32; 4]> {
         a != b
     };
     // The fleets' own columns stay open from top to bottom.
+    let own_column =
+        |e: usize| e >= uprights && matches!((e - uprights) % cols, c if c == 0 || c == cols - 1);
     let mut order = Vec::new();
     for e in 0..uprights + levels {
-        let own_column =
-            e >= uprights && matches!((e - uprights) % cols, c if c == 0 || c == cols - 1);
-        if own_column {
+        if own_column(e) {
             join(&mut group, e);
         } else if lopsided || e <= twin(e) {
             order.push(e);
@@ -320,6 +548,64 @@ fn maze(w: f32, h: f32, t: f32, seed: u64, lopsided: bool) -> Vec<[f32; 4]> {
     // Walls in a line become one bar. Each runs half a thickness past its
     // ends so corners close, and off the field where it meets the edge.
     let (cw, ch) = (w / cols as f32, h / rows as f32);
+
+    // Doors: some of the ways left open between cells. They are drawn after
+    // the walls, so a maze has the same walls with doors or without. An even
+    // draw gives a door and its twin together; a way that is its own twin
+    // gets none, since a door slides from one end and would not be even.
+    let mut picked = Vec::new();
+    let mut first = None;
+    for e in 0..uprights + levels {
+        if wall[e] || own_column(e) || twin(e) == e || (!lopsided && e > twin(e)) {
+            continue;
+        }
+        first.get_or_insert(e);
+        if rng.f32() < MAZE_DOORS {
+            picked.push(e);
+        }
+    }
+    if picked.is_empty() {
+        picked.extend(first);
+    }
+    let door = |e: usize| -> Door {
+        // Where the way meets the edge of the field the door comes in from
+        // beyond it.
+        let lap = |k: usize, of: usize| {
+            if k == 0 || k == of {
+                PAST_THE_EDGE
+            } else {
+                t / 2.0
+            }
+        };
+        if e < uprights {
+            let (c, r) = (e % (cols - 1), e / (cols - 1));
+            let x = cw * (c + 1) as f32;
+            Door {
+                min: [x - t / 2.0, ch * r as f32],
+                max: [x + t / 2.0, ch * (r + 1) as f32],
+                axis: 1,
+                from_high: e > twin(e),
+                lap: [lap(r, rows), lap(r + 1, rows)],
+            }
+        } else {
+            let (c, r) = ((e - uprights) % cols, (e - uprights) / cols);
+            let y = ch * (r + 1) as f32;
+            Door {
+                min: [cw * c as f32, y - t / 2.0],
+                max: [cw * (c + 1) as f32, y + t / 2.0],
+                axis: 0,
+                from_high: e > twin(e),
+                lap: [t / 2.0; 2],
+            }
+        }
+    };
+    for e in picked {
+        doors.push(door(e));
+        if !lopsided {
+            doors.push(door(twin(e)));
+        }
+    }
+
     let reach = |k: usize, of: usize, size: f32| -> f32 {
         if k == 0 {
             -PAST_THE_EDGE
@@ -619,5 +905,145 @@ mod tests {
         assert_eq!(Layout::from_name("PINWHEEL"), Some(Layout::Pinwheel));
         assert_eq!(Layout::from_name("maze"), Some(Layout::Maze));
         assert_eq!(Layout::from_name("moat"), None);
+    }
+
+    #[test]
+    fn only_drawn_layouts_have_doors_and_every_doorway_of_a_room_has_one() {
+        for layout in Layout::FIXED {
+            assert_eq!(layout.doors_for(1280.0, 800.0, 3, false), None);
+        }
+        for seed in 0..40 {
+            for lopsided in [false, true] {
+                let doors = Layout::Rooms
+                    .doors_for(1280.0, 800.0, seed, lopsided)
+                    .expect("rooms have doors");
+                assert_eq!(doors.doors.len(), 4, "seed {seed}");
+                for (w, h) in FIELDS {
+                    let n = Layout::Maze
+                        .doors_for(w, h, seed, lopsided)
+                        .map_or(0, |d| d.doors.len());
+                    assert!(n >= usize::from(w >= 1280.0), "seed {seed} on {w}x{h}: {n}");
+                }
+            }
+        }
+    }
+
+    /// The timer: open, a slide shut, shut, a slide open, and round again.
+    /// A door never moves more than its share of the slide in one step, and
+    /// every move is announced.
+    #[test]
+    fn doors_follow_one_timer_and_give_warning() {
+        for seed in 0..20 {
+            let doors = Layout::Rooms
+                .doors_for(1280.0, 800.0, seed, false)
+                .expect("rooms have doors");
+            assert_eq!(doors.phase(0), Phase::Open, "seed {seed}");
+            assert!(!doors.about_to_move(0), "seed {seed}");
+            let mut seen = [false; 4];
+            for step in 0..4000u64 {
+                let (now, next) = (doors.share(step), doors.share(step + 1));
+                assert!(
+                    (next - now).abs() <= 1.0 / SLIDE as f32 + 1e-6,
+                    "step {step}"
+                );
+                let (phase, after) = (doors.phase(step), doors.phase(step + 1));
+                seen[phase as usize] = true;
+                match phase {
+                    Phase::Open => assert_eq!(now, 0.0),
+                    Phase::Shut => assert_eq!(now, 1.0),
+                    Phase::Closing => assert!(next >= now && now > 0.0),
+                    Phase::Opening => assert!(next <= now && now < 1.0),
+                }
+                if phase != after && matches!(phase, Phase::Open | Phase::Shut) {
+                    assert!(doors.about_to_move(step), "step {step}: no warning");
+                    assert!(doors.about_to_move(step + 1 - WARNING));
+                    assert!(!doors.about_to_move(step - WARNING));
+                }
+                assert_eq!(
+                    doors.in_the_way(step),
+                    matches!(phase, Phase::Closing | Phase::Shut)
+                );
+            }
+            assert_eq!(seen, [true; 4], "seed {seed}");
+            // Another seed, another timer.
+            let other = Layout::Rooms.doors_for(1280.0, 800.0, seed + 100, false);
+            assert_ne!(other.map(|d| (d.open_for, d.shut_for, d.offset)), {
+                Some((doors.open_for, doors.shut_for, doors.offset))
+            });
+        }
+    }
+
+    /// In an even draw the doors are their own image under a half turn at
+    /// every moment of the slide, so they give neither side the better ground.
+    #[test]
+    fn the_doors_of_an_even_draw_are_their_own_half_turn_all_the_way_shut() {
+        for layout in DRAWN {
+            for seed in 0..40 {
+                for (w, h) in FIELDS {
+                    let Some(doors) = layout.doors_for(w, h, seed, false) else {
+                        continue;
+                    };
+                    for share in [0.1, 0.5, 0.95, 1.0] {
+                        let bars: Vec<Bar> =
+                            doors.doors.iter().filter_map(|d| d.bar(share)).collect();
+                        assert_eq!(bars.len(), doors.doors.len());
+                        assert!(
+                            own_half_turn(&bars, w, h),
+                            "{layout:?} seed {seed} on {w}x{h} at {share}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A shut door fills its doorway and runs on into the walls beside it;
+    /// a door part way shut leaves the rest of the doorway clear.
+    #[test]
+    fn a_door_slides_across_its_doorway_from_one_end() {
+        for layout in DRAWN {
+            for seed in 0..20 {
+                let (w, h) = FIELDS[2];
+                let doors = layout.doors_for(w, h, seed, seed % 2 == 1).expect("doors");
+                assert_eq!(doors.bars(0).count(), 0);
+                for d in &doors.doors {
+                    assert_eq!(d.bar(0.0), None);
+                    let a = d.axis;
+                    let shut = d.bar(1.0).expect("a shut door");
+                    assert!(shut.min[a] < d.min[a] && shut.max[a] > d.max[a]);
+                    assert_eq!(
+                        (shut.min[1 - a], shut.max[1 - a]),
+                        (d.min[1 - a], d.max[1 - a])
+                    );
+                    let half = d.bar(0.5).expect("a door half shut");
+                    let middle = (d.min[a] + d.max[a]) / 2.0;
+                    let (from, to) = if d.from_high {
+                        (half.max[a], half.min[a])
+                    } else {
+                        (half.min[a], half.max[a])
+                    };
+                    assert!((to - middle).abs() < 0.01, "{layout:?} seed {seed}");
+                    assert!(from < d.min[a] || from > d.max[a]);
+                }
+            }
+        }
+    }
+
+    /// With its doors shut a room is sealed. That is meant: the fleets wait
+    /// at the doors. With them open the field can be crossed, as ever.
+    #[test]
+    fn shut_doors_seal_the_rooms() {
+        for seed in 0..20 {
+            let (w, h) = FIELDS[1];
+            let walls = Layout::Rooms.bars_for(w, h, seed, seed % 2 == 1);
+            let doors = Layout::Rooms
+                .doors_for(w, h, seed, seed % 2 == 1)
+                .expect("rooms have doors");
+            let shut: Vec<Bar> = walls.iter().copied().chain(doors.shut()).collect();
+            let mut routes = crate::route::Routes::with_doors(w, h, &walls, &shut);
+            assert!(routes.joined(), "seed {seed}");
+            assert!(routes.set_shut(true));
+            assert!(!routes.joined(), "seed {seed}: a way out past shut doors");
+        }
     }
 }
