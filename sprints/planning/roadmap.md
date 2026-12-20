@@ -9,17 +9,15 @@
   fleets, session stats), 003 (multithreaded step), 004 (settings flyout, the
   field fills the window), 005 (rocks bounce and break up), 006 (asteroid
   flow), 007 (static barriers), 008 (mixed fields), 009 (drones go round walls),
-  010 (after-battle tweaks, frame breakdown), 011 (fleet caps) and 012
-  (rooms, a maze, and routes round the walls) are done;
+  010 (after-battle tweaks, frame breakdown), 011 (fleet caps), 012
+  (rooms, a maze, and routes round the walls) and 013 (doors that open and
+  shut) are done;
   see `sprints/`.
 
 ## Next
 
 - Decide the project's single home machine and deploy with `knarr` (after
   Ken's Christmas 2026 trip; until then there are two working clones).
-- Moving barriers: doors that open and close (korg 5508, proposal 5514). The
-  routes from sprint 012 already refill every other step, so a door only
-  has to change which cells are closed.
 - Balance: Phalanx loses to Pincer 0 of 16 and Skirmish wins little, so
   retreat and tight formation do not yet pay for themselves. `just matrix` is
   the tool for this.
@@ -38,6 +36,9 @@
   fleets was built and dropped because small, slow-looking drones lose the
   look; it would want zoom and pan. Other routes: a faster neighbour
   search, the step on its own thread.
+- More that moves: doors that react to a fleet coming near, and bars that
+  slide about instead of closing a doorway. Sprint 013 built doors on a
+  timer only.
 - Browser build of the shell (wgpu on WebGPU).
 - Projectiles instead of instant hits; drone classes; objectives to hold.
 - Replays from a seed, so a good battle can be watched again.
