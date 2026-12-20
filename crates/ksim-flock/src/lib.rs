@@ -851,7 +851,10 @@ impl Flock {
                     let enemies = (0..n)
                         .filter(|&i| self.alive[i] && self.team[i] as usize != t)
                         .map(|i| [self.px[i], self.py[i]]);
-                    routes.fill(t, enemies, &self.bars);
+                    let own = (0..n)
+                        .filter(|&i| self.alive[i] && self.team[i] as usize == t)
+                        .map(|i| [self.px[i], self.py[i]]);
+                    routes.fill(t, enemies, own, &self.bars);
                 }
             }
             self.routes = Some(routes);

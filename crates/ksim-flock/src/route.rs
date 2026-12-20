@@ -266,6 +266,8 @@ pub(crate) struct Routes {
     /// open. A drone the doors cut off follows these, which brings it to
     /// the door on its way, and it waits there.
     through: [Vec<u32>; 2],
+    /// Whether a fleet has anyone cut off, and so has `through` filled in.
+    cut_off: [bool; 2],
     /// Kept between fills so they do not allocate.
     heap: BinaryHeap<Reverse<(u32, u32)>>,
 }
@@ -279,6 +281,7 @@ impl Routes {
             shut: false,
             dist: [vec![FAR; cells], vec![FAR; cells]],
             through: [Vec::new(), Vec::new()],
+            cut_off: [false; 2],
             heap: BinaryHeap::new(),
         }
     }
@@ -302,16 +305,26 @@ impl Routes {
         changed
     }
 
-    /// Fill in `team`'s distances from where its enemies are now.
+    /// Fill in `team`'s distances from where its enemies are now. `own` is
+    /// where its own drones are: only if shut doors have cut one of them off
+    /// is the second set of distances, through the doors, worked out.
     pub(crate) fn fill(
         &mut self,
         team: usize,
         enemies: impl Iterator<Item = [f32; 2]> + Clone,
+        mut own: impl Iterator<Item = [f32; 2]>,
         bars: &[Bar],
     ) {
         let now = &self.ground[usize::from(self.shut)];
         now.fill(&mut self.dist[team], &mut self.heap, enemies.clone(), bars);
-        if self.shut {
+        self.cut_off[team] = self.shut && {
+            let dist = &self.dist[team];
+            own.any(|p| {
+                let c = now.cell(p);
+                !now.closed[c] && dist[c] == FAR
+            })
+        };
+        if self.cut_off[team] {
             self.ground[0].fill(&mut self.through[team], &mut self.heap, enemies, bars);
         }
     }
@@ -322,7 +335,7 @@ impl Routes {
     pub(crate) fn toward(&self, team: usize, from: [f32; 2], bars: &[Bar]) -> Option<[f32; 2]> {
         let now = &self.ground[usize::from(self.shut)];
         now.toward(&self.dist[team], from, bars).or_else(|| {
-            self.shut
+            self.cut_off[team]
                 .then(|| self.ground[0].toward(&self.through[team], from, bars))
                 .flatten()
         })
@@ -358,7 +371,12 @@ mod tests {
     #[test]
     fn a_route_leads_round_the_end_of_a_wall() {
         let (mut routes, bars) = walled();
-        routes.fill(0, [[300.0, 60.0]].into_iter(), &bars);
+        routes.fill(
+            0,
+            [[300.0, 60.0]].into_iter(),
+            [[100.0, 40.0]].into_iter(),
+            &bars,
+        );
         // Follow the route from the far side of the wall, a few cells at a
         // time. It must arrive, and never pass through the wall.
         let mut at = [100.0, 60.0];
@@ -382,13 +400,23 @@ mod tests {
     #[test]
     fn a_drone_against_a_wall_steps_off_it_on_its_own_side() {
         let (mut routes, bars) = walled();
-        routes.fill(0, [[300.0, 60.0]].into_iter(), &bars);
+        routes.fill(
+            0,
+            [[300.0, 60.0]].into_iter(),
+            [[100.0, 40.0]].into_iter(),
+            &bars,
+        );
         // Touching the left face of the wall, level with the enemy.
         let from = [bars[0].min[0] - 0.5, 60.0];
         let to = routes.toward(0, from, &bars).expect("a way");
         assert!(to[0] < bars[0].min[0], "{to:?}");
         // And an enemy touching the right face is reached from the right.
-        routes.fill(0, [[bars[0].max[0] + 0.5, 60.0]].into_iter(), &bars);
+        routes.fill(
+            0,
+            [[bars[0].max[0] + 0.5, 60.0]].into_iter(),
+            [[100.0, 40.0]].into_iter(),
+            &bars,
+        );
         let near = routes.cell([bars[0].max[0] + 20.0, 60.0]);
         let over = routes.cell([bars[0].min[0] - 20.0, 60.0]);
         assert!(routes.dist[0][near] < 60, "{}", routes.dist[0][near]);
@@ -398,16 +426,21 @@ mod tests {
     #[test]
     fn there_is_no_route_without_an_enemy_or_through_a_closed_wall() {
         let (mut routes, mut bars) = walled();
-        routes.fill(0, std::iter::empty(), &bars);
+        routes.fill(0, std::iter::empty(), [[100.0, 40.0]].into_iter(), &bars);
         assert_eq!(routes.toward(0, [100.0, 60.0], &bars), None);
         // In the enemy's own cell there is nowhere further to go.
-        routes.fill(0, [[100.0, 60.0]].into_iter(), &bars);
+        routes.fill(
+            0,
+            [[100.0, 60.0]].into_iter(),
+            [[100.0, 40.0]].into_iter(),
+            &bars,
+        );
         assert_eq!(routes.toward(0, [101.0, 61.0], &bars), None);
         // Close the gap at the bottom: the two halves no longer join.
         bars[0].max[1] = 400.0;
         let mut shut = Routes::new(400.0, 300.0, &bars);
         assert!(!shut.joined());
-        shut.fill(0, [[300.0, 60.0]].into_iter(), &bars);
+        shut.fill(0, [[300.0, 60.0]].into_iter(), std::iter::empty(), &bars);
         assert_eq!(shut.toward(0, [100.0, 60.0], &bars), None);
         assert!(routes.joined());
     }
@@ -433,7 +466,7 @@ mod tests {
         let (mut routes, walls, shut) = doored();
         let enemy = [[300.0, 40.0]];
         // Doors open: the way leads through the doorway and arrives.
-        routes.fill(0, enemy.into_iter(), &walls);
+        routes.fill(0, enemy.into_iter(), [[100.0, 40.0]].into_iter(), &walls);
         let mut at = [100.0, 40.0];
         for _ in 0..200 {
             match routes.toward(0, at, &walls) {
@@ -449,7 +482,7 @@ mod tests {
         // Doors shut: there is no way, and the drone is led to the door.
         assert!(routes.set_shut(true));
         assert!(!routes.set_shut(true), "nothing changed the second time");
-        routes.fill(0, enemy.into_iter(), &shut);
+        routes.fill(0, enemy.into_iter(), [[100.0, 40.0]].into_iter(), &shut);
         let mut at = [100.0, 40.0];
         for _ in 0..200 {
             let Some(next) = routes.toward(0, at, &shut) else {
@@ -474,7 +507,7 @@ mod tests {
 
         // Open again, and the way through is back.
         assert!(routes.set_shut(false));
-        routes.fill(0, enemy.into_iter(), &walls);
+        routes.fill(0, enemy.into_iter(), [[100.0, 40.0]].into_iter(), &walls);
         let next = routes.toward(0, at, &walls).expect("a way");
         assert!(!walls.iter().any(|b| b.crosses(at, next)));
     }
