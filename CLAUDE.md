@@ -96,8 +96,9 @@ every core.
 - `ksim --fleet N` plays one fixed battle at that size. Use it for timing, so
   figures stay comparable between sprints. `--flow` puts that battle in an
   asteroid flow; `--barriers pinwheel` (or `bar`, `two-bars`, `rooms`,
-  `maze`) among barriers, and `--lopsided` draws rooms or a maze asymmetric;
-  `--rocks N` sets its drifting rocks. These combine.
+  `maze`) among barriers, `--lopsided` draws rooms or a maze asymmetric, and
+  `--doors` gives them doors; `--rocks N` sets its drifting rocks. These
+  combine.
 - The dev profile is optimised (`opt-level = 2`) because an unoptimised
   simulation is unwatchable.
 
@@ -170,6 +171,20 @@ every core.
   gives the two sides different ground on purpose: in the window that is one
   random battle in three among rooms or in a maze, and the statistics say
   "uneven". Fairness then holds over many draws, not within one battle.
+- **Doors are the only bars that move** (`Config.doors`, off by default, so
+  battles without them are unchanged). Among rooms every doorway has one; in
+  a maze some of the ways between cells do. All the doors of a battle share
+  one timer, a function of the seed and the step number alone, and a door
+  slides across its doorway in a second. `Flock.bars` is the walls followed
+  by the doors as far shut as they are now; `set_doors` rebuilds it at the
+  end of each step, in the serial part. Routes keep two grids, doors open
+  and doors shut, and a fleet that shut doors cut off follows the distances
+  it would have were they open, which brings it to the door. In an even draw
+  a door and its half-turn twin slide from opposite ends; keep that, it is
+  what keeps doors fair, and there is a test.
+- **A closing door puts a drone out sideways**, to the nearer side of the
+  door, never along it (`Flock::clear_doorways`). Swept along, a drone ends
+  up cornered where the door meets the walls.
 - **A wall pushes a drone out by the face nearest the drone**, never the
   face nearest the point it is looking ahead to. For a fast drone and a thick
   wall those differ, and the second pins it against the wall.

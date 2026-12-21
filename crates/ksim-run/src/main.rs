@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! ksim-run battle [--seed N] [--per-side N] [--na N] [--nb N] [--a NAME] [--b NAME]
-//!                 [--fa NAME] [--fb NAME] [--rocks N] [--flow 1] [--barriers NAME] [--lopsided 1]
+//!                 [--fa NAME] [--fb NAME] [--rocks N] [--flow 1] [--barriers NAME] [--lopsided 1] [--doors 1]
 //!                 [--size WxH]
 //! ksim-run matrix [--seeds N] [--per-side N] [--rocks N] [--size WxH]
 //! ksim-run underdog [--seeds N] [--small N] [--a NAME] [--b NAME]
@@ -23,6 +23,7 @@ usage: ksim-run <battle|matrix|bench> [options]
            --seed N  --per-side N  --rocks N  --flow 1  --size WxH
            --barriers NAME       bars, with or without rocks and a flow
            --lopsided 1          rooms or a maze drawn unevenly for the two sides
+           --doors 1             rooms or a maze with doors that open and shut
            --na N --nb N         fleet size for the left and right side
            --a NAME --b NAME     doctrine for the left and right side
            --fa NAME --fb NAME   formation for the left and right side
@@ -68,6 +69,7 @@ fn base_config(options: &Options) -> Result<Config, String> {
         rocks: number(options, "rocks", 0)?,
         flow: number(options, "flow", 0u8)? != 0,
         lopsided: number(options, "lopsided", 0u8)? != 0,
+        doors: number(options, "doors", 0u8)? != 0,
         seed: number(options, "seed", 1)?,
         ..Config::default()
     };
@@ -153,10 +155,11 @@ fn battle(options: &Options) -> Result<(), String> {
         cfg.rocks,
         match (cfg.barriers, cfg.flow) {
             (Some(layout), flow) => format!(
-                "{}, barriers: {}{}",
+                "{}, barriers: {}{}{}",
                 if flow { " and a flow" } else { "" },
                 layout.name(),
-                if cfg.lopsided { " (lopsided)" } else { "" }
+                if cfg.lopsided { " (lopsided)" } else { "" },
+                if cfg.doors { " with doors" } else { "" }
             ),
             (None, true) => " and a flow".to_string(),
             (None, false) => String::new(),
@@ -164,6 +167,17 @@ fn battle(options: &Options) -> Result<(), String> {
         flock.rocks.len(),
         cfg.seed
     );
+    if let Some(doors) = &flock.doors {
+        let (open, shut, first) = doors.timing();
+        let seconds = |steps: u64| steps as f32 * ksim_flock::DT;
+        println!(
+            "doors  {}, open {:.1} s and shut {:.1} s in turn, first closing at {:.1} s",
+            doors.doors.len(),
+            seconds(open),
+            seconds(shut),
+            seconds(first)
+        );
+    }
     let timed_out = if flock.count[0] > 0 && flock.count[1] > 0 {
         " (time limit)"
     } else {

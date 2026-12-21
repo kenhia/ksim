@@ -29,7 +29,7 @@ mod rng;
 mod route;
 mod score;
 
-pub use barrier::{Bar, Layout};
+pub use barrier::{Bar, Door, Doors, Layout, Phase, SLIDE, WARNING};
 pub use formation::Formation;
 pub use rng::hash01;
 use rng::Rng;
@@ -171,6 +171,9 @@ pub struct Config {
     /// image under a half turn; a lopsided one is not, so its ground may suit
     /// a side. The fixed layouts take no notice.
     pub lopsided: bool,
+    /// Rooms and the maze may have doors, which open and shut on one timer
+    /// through the battle. The fixed layouts take no notice.
+    pub doors: bool,
     pub seed: u64,
 }
 
@@ -186,6 +189,7 @@ impl Default for Config {
             flow: false,
             barriers: None,
             lopsided: false,
+            doors: false,
             seed: 1,
         }
     }
@@ -362,8 +366,13 @@ pub struct Flock {
     /// May be changed between steps; takes effect on the next one.
     pub doctrine: [Doctrine; 2],
     pub rocks: Vec<Rock>,
-    /// Barriers. They never move.
+    /// Barriers: the walls, which never move, and after them the doors as
+    /// far shut as they are now.
     pub bars: Vec<Bar>,
+    /// How many of `bars` are walls.
+    walls: usize,
+    /// The doors and their timer, in a layout that has them.
+    pub doors: Option<Doors>,
     /// Routes round the walls, for the layouts that have dead ends.
     routes: Option<Routes>,
     /// Living drones on each team.
@@ -457,6 +466,11 @@ impl Flock {
             bars: cfg.barriers.map_or(Vec::new(), |layout| {
                 layout.bars_for(w, h, cfg.seed, cfg.lopsided)
             }),
+            walls: 0,
+            doors: cfg
+                .barriers
+                .filter(|_| cfg.doors)
+                .and_then(|layout| layout.doors_for(w, h, cfg.seed, cfg.lopsided)),
             routes: None,
             count: cfg.size,
             time: 0.0,
@@ -514,9 +528,17 @@ impl Flock {
             flock.cooldown[i] = rng.f32() * COOLDOWN;
         }
 
+        flock.walls = flock.bars.len();
         if cfg.barriers.is_some_and(Layout::drawn) {
-            flock.routes = Some(Routes::new(w, h, &flock.bars));
+            flock.routes = Some(match &flock.doors {
+                None => Routes::new(w, h, &flock.bars),
+                Some(doors) => {
+                    let shut: Vec<Bar> = flock.bars.iter().copied().chain(doors.shut()).collect();
+                    Routes::with_doors(w, h, &flock.bars, &shut)
+                }
+            });
         }
+        flock.set_doors();
         if cfg.flow {
             flock.start_flow();
         }
@@ -691,7 +713,38 @@ impl Flock {
             h = (h ^ word).wrapping_mul(0x0000_0100_0000_01B3);
             h = (h ^ o.radius.to_bits() as u64).wrapping_mul(0x0000_0100_0000_01B3);
         }
+        // And how far shut the doors are. A field without doors hashes as
+        // it always did.
+        if let Some(doors) = &self.doors {
+            let word = doors.share(self.step_no).to_bits() as u64;
+            h = (h ^ word).wrapping_mul(0x0000_0100_0000_01B3);
+        }
         h
+    }
+
+    /// The walls: the bars that never move.
+    pub fn walls(&self) -> &[Bar] {
+        &self.bars[..self.walls]
+    }
+
+    /// The doors as bars, as far shut as they are now.
+    pub fn door_bars(&self) -> &[Bar] {
+        &self.bars[self.walls..]
+    }
+
+    /// What the doors are doing now, and whether they are about to move.
+    pub fn door_phase(&self) -> Option<(Phase, bool)> {
+        let doors = self.doors.as_ref()?;
+        Some((doors.phase(self.step_no), doors.about_to_move(self.step_no)))
+    }
+
+    /// Put the doors where the timer says they are at this step. Serial, and
+    /// a function of the seed and the step number alone.
+    fn set_doors(&mut self) {
+        if let Some(doors) = &self.doors {
+            self.bars.truncate(self.walls);
+            self.bars.extend(doors.bars(self.step_no));
+        }
     }
 
     fn build_grid(&mut self) {
@@ -785,13 +838,23 @@ impl Flock {
         };
         // Routes are refreshed for one fleet at a time, each every fourth
         // step: drones move a tenth of a cell in a step.
+        // When the doors start to close or to open the ground changes, and
+        // both fleets are refreshed at once.
         if let Some(mut routes) = self.routes.take() {
+            let in_the_way = self
+                .doors
+                .as_ref()
+                .is_some_and(|d| d.in_the_way(self.step_no));
+            let changed = routes.set_shut(in_the_way);
             for t in 0..2 {
-                if self.step_no == 0 || self.step_no % 4 == 2 * t as u64 {
+                if self.step_no == 0 || changed || self.step_no % 4 == 2 * t as u64 {
                     let enemies = (0..n)
                         .filter(|&i| self.alive[i] && self.team[i] as usize != t)
                         .map(|i| [self.px[i], self.py[i]]);
-                    routes.fill(t, enemies, &self.bars);
+                    let own = (0..n)
+                        .filter(|&i| self.alive[i] && self.team[i] as usize == t)
+                        .map(|i| [self.px[i], self.py[i]]);
+                    routes.fill(t, enemies, own, &self.bars);
                 }
             }
             self.routes = Some(routes);
@@ -843,6 +906,48 @@ impl Flock {
 
         self.time += DT;
         self.step_no += 1;
+        self.set_doors();
+        self.clear_doorways();
+    }
+
+    /// A door that slides shut moves a little each step, and may come to
+    /// overlap a drone that was standing in the doorway. Such a drone is put
+    /// out to whichever side of the door is nearer, never along it: the end
+    /// of a door runs into walls, and a drone swept there would be cornered.
+    /// So nobody is ever left inside a door. Serial and in drone order.
+    fn clear_doorways(&mut self) {
+        let Some(doors) = &self.doors else {
+            return;
+        };
+        if doors.phase(self.step_no) != Phase::Closing {
+            return;
+        }
+        let share = doors.share(self.step_no);
+        for i in 0..self.px.len() {
+            if !self.alive[i] {
+                continue;
+            }
+            let mut p = [self.px[i], self.py[i]];
+            // Stepping out of a door beside a wall can mean entering the
+            // wall, and leaving that can mean entering the door again.
+            for _ in 0..3 {
+                let mut moved = false;
+                for door in &doors.doors {
+                    if let Some(to) = door.put_out(share, p) {
+                        (p, moved) = (to, true);
+                    }
+                }
+                if !moved {
+                    break;
+                }
+                for b in self.walls() {
+                    if b.holds(p, 0.0) {
+                        p = b.surface(p).0;
+                    }
+                }
+            }
+            [self.px[i], self.py[i]] = p;
+        }
     }
 
     /// Rocks drift, wrap around the field, bounce off each other and break.
@@ -2559,5 +2664,205 @@ mod tests {
         let lost = flock.start[0] + flock.start[1] - flock.count[0] - flock.count[1];
         assert_eq!(deaths, lost);
         assert!(shots >= lost * HIT_POINTS as usize);
+    }
+
+    fn doored(layout: Layout, seed: u64, lopsided: bool) -> Config {
+        Config {
+            doors: true,
+            ..drawn(layout, seed, lopsided)
+        }
+    }
+
+    /// Doors open and shut through a battle. It is still fought to a finish,
+    /// it replays, and at no step is a drone inside a wall or a door.
+    #[test]
+    fn battles_with_doors_are_fought_out_and_nobody_is_shut_in_a_door() {
+        for layout in [Layout::Rooms, Layout::Maze] {
+            let (mut slowest, mut moved) = (0.0f32, 0u32);
+            for seed in 0..8u64 {
+                let s = seed as usize;
+                let cfg = Config {
+                    doctrine: [Doctrine::ALL[s % 4], Doctrine::ALL[(s / 4 + 1) % 4]],
+                    formation: [Formation::ALL[s % 9], Formation::ALL[(s * 5 + 2) % 9]],
+                    rocks: if seed % 4 == 3 { 5 } else { 0 },
+                    ..doored(layout, seed, seed % 3 == 2)
+                };
+                let mut flock = Flock::new(&cfg);
+                assert!(flock.doors.is_some(), "{layout:?} seed {seed}: no doors");
+                assert!(
+                    flock.door_bars().is_empty(),
+                    "a battle starts with doors open"
+                );
+                while !flock.finished() {
+                    flock.step();
+                    moved += u32::from(matches!(
+                        flock.door_phase(),
+                        Some((Phase::Closing | Phase::Opening, _))
+                    ));
+                    for d in flock.drones() {
+                        assert!(
+                            !flock.bars.iter().any(|b| b.holds([d.x, d.y], -0.01)),
+                            "{layout:?} seed {seed} at {:.1} s: drone in a wall or a door",
+                            flock.time
+                        );
+                    }
+                }
+                slowest = slowest.max(flock.time);
+                assert!(
+                    flock.time < TIME_LIMIT,
+                    "{layout:?} seed {seed}: undecided, {:?} left",
+                    flock.count
+                );
+                if seed < 2 {
+                    let mut again = Flock::new(&cfg);
+                    again.run();
+                    assert_eq!(again.checksum(), flock.checksum(), "{layout:?} seed {seed}");
+                }
+            }
+            println!(
+                "{:<6} with doors: longest battle {slowest:.0} s",
+                layout.name()
+            );
+            assert!(moved > 0, "{layout:?}: no door ever moved");
+        }
+    }
+
+    #[test]
+    fn doors_never_make_the_result_depend_on_the_thread_count() {
+        for layout in [Layout::Rooms, Layout::Maze] {
+            let cfg = Config {
+                size: [900, 700],
+                formation: [Formation::Wedge, Formation::Scatter],
+                rocks: 3,
+                ..doored(layout, 5, true)
+            };
+            let run = |threads: usize| {
+                let mut flock = Flock::new(&cfg);
+                flock.threads = threads;
+                for _ in 0..1500 {
+                    flock.step();
+                }
+                (flock.checksum(), flock.count)
+            };
+            let single = run(1);
+            assert_eq!(run(4), single, "{layout:?}: 4 threads differ from 1");
+            assert_eq!(run(7), single, "{layout:?}: 7 threads differ from 1");
+            // The doors are part of the battle: without them it goes otherwise.
+            let mut plain = Flock::new(&Config {
+                doors: false,
+                ..cfg.clone()
+            });
+            for _ in 0..1500 {
+                plain.step();
+            }
+            assert_ne!(
+                plain.checksum(),
+                single.0,
+                "{layout:?}: doors changed nothing"
+            );
+        }
+    }
+
+    /// An even draw gives a door and its twin together and one timer moves
+    /// them all, so doors give neither side the better ground.
+    #[test]
+    fn mirror_matches_with_doors_favour_neither_side() {
+        for layout in [Layout::Rooms, Layout::Maze] {
+            let battles = 24;
+            let mut wins = [0u32; 2];
+            for seed in 0..battles {
+                let cfg = Config {
+                    size: [300; 2],
+                    doctrine: [Doctrine::SWARM; 2],
+                    ..doored(layout, seed, false)
+                };
+                if let Outcome::Win(team) = Flock::new(&cfg).run() {
+                    wins[team as usize] += 1;
+                }
+            }
+            println!(
+                "{:<6} with doors: left {}, right {}",
+                layout.name(),
+                wins[0],
+                wins[1]
+            );
+            assert!(
+                (5..=19).contains(&wins[0]),
+                "{layout:?} with doors: left won {} of {battles}, right {}",
+                wins[0],
+                wins[1],
+            );
+        }
+    }
+
+    /// A drone standing in a doorway as the door slides shut is put out of
+    /// it, a step at a time, and is never inside the door.
+    #[test]
+    fn a_door_closing_on_drones_puts_them_out() {
+        let mut flock = Flock::new(&Config {
+            size: [60; 2],
+            ..doored(Layout::Rooms, 3, false)
+        });
+        let doors = flock.doors.clone().expect("rooms have doors");
+        while doors.phase(flock.step_no + 1) != Phase::Closing {
+            flock.step();
+        }
+        // Line everyone up along the doorways, in the path of the doors.
+        for i in 0..flock.px.len() {
+            let door = doors.doors[i % doors.doors.len()];
+            let along = (i / doors.doors.len()) as f32 / 30.0;
+            flock.px[i] = door.min[0] + (door.max[0] - door.min[0]) * (0.05 + 0.9 * along);
+            flock.py[i] = door.min[1] + (door.max[1] - door.min[1]) * (0.05 + 0.9 * along);
+            (flock.vx[i], flock.vy[i]) = (0.0, 0.0);
+        }
+        let mut shut = false;
+        for _ in 0..SLIDE + 30 {
+            flock.step();
+            shut |= flock.door_phase().map(|p| p.0) == Some(Phase::Shut);
+            for d in flock.drones() {
+                assert!(
+                    !flock.bars.iter().any(|b| b.holds([d.x, d.y], -0.01)),
+                    "drone inside a bar at step {}",
+                    flock.step_no
+                );
+                assert!(d.x.is_finite() && d.y.is_finite());
+            }
+        }
+        assert!(shut, "the doors never shut");
+        assert_eq!(flock.door_bars().len(), doors.doors.len());
+    }
+
+    /// Among rooms every doorway has a door, so when they shut each fleet
+    /// that is still at home is cut off. It does not give up: it is sent to
+    /// the door on its way, and when the doors open the battle goes on.
+    #[test]
+    fn a_fleet_shut_in_its_room_waits_at_the_door() {
+        let mut flock = Flock::new(&Config {
+            size: [200; 2],
+            formation: [Formation::Block; 2],
+            ..doored(Layout::Rooms, 4, false)
+        });
+        let doors = flock.doors.clone().expect("rooms have doors");
+        // Shut the doors on both fleets at home: start the battle at the
+        // moment the doors begin to close.
+        while doors.phase(flock.step_no) != Phase::Closing {
+            flock.step_no += 1;
+        }
+        for _ in 0..SLIDE + 240 {
+            flock.step();
+        }
+        assert_eq!(flock.door_phase().map(|p| p.0), Some(Phase::Shut));
+        assert_eq!(flock.count, [200, 200], "nobody can have been reached");
+        // Most of each fleet has gone to a door and stands near it.
+        let near = |x: f32, y: f32| {
+            doors.shut().any(|b| {
+                let n = b.nearest([x, y]);
+                (n[0] - x).hypot(n[1] - y) < 110.0
+            })
+        };
+        let waiting = flock.drones().filter(|d| near(d.x, d.y)).count();
+        assert!(waiting > 300, "{waiting} of 400 are at a door");
+        flock.run();
+        assert!(flock.time < TIME_LIMIT, "undecided: {:?} left", flock.count);
     }
 }
